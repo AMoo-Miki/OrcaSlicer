@@ -1,0 +1,113 @@
+name: Build dev
+
+on:
+  push:
+    branches:
+     - dev
+    paths:
+     - 'deps/**'
+     - 'src/**'
+     - 'tests/**'
+     - '**/CMakeLists.txt'
+     - 'version.inc'
+     - 'localization/**'
+     - 'resources/**'
+     - ".github/workflows/build_*.yml"
+     - 'scripts/flatpak/**'
+
+  workflow_dispatch: # allows for manual dispatch
+    inputs:
+      build-deps-only:
+        description: 'Only build dependencies (bypasses caching)'
+        type: boolean
+        default: false
+      release:
+        description: 'Publish the build as a release once its tests pass'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+  
+
+jobs:
+  build_windows:
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+      build-deps-only: ${{ inputs.build-deps-only || false }}
+      force-build: false
+    secrets: inherit
+
+  unit_tests_windows_x64:
+    name: Windows x64
+    needs: build_windows
+    if: ${{ !cancelled() && success() && !inputs.build-deps-only }}
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: windows-latest
+      artifact: ${{ github.sha }}-tests-windows-x64
+
+  # A release is named after the upstream commit dev is based on, so a release says which
+  # OrcaSlicer it carries the matcher on. Releasing again on the same base replaces it.
+  release:
+    name: Release
+    needs: [build_windows, unit_tests_windows_x64]
+    if: ${{ !cancelled() && success() && inputs.release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Find the upstream base
+        id: base
+        run: |
+          git fetch --no-tags https://github.com/OrcaSlicer/OrcaSlicer.git main
+          base=$(git merge-base HEAD FETCH_HEAD)
+          version=$(grep 'set(SoftFever_VERSION' version.inc | cut -d '"' -f2)
+          short=${base:0:10}
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version-fm-$short" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Windows_V*
+          path: artifacts
+
+      - name: Package
+        run: |
+          short=${{ steps.base.outputs.short }}
+          mkdir out
+          portable=$(find artifacts -maxdepth 1 -type d -name 'OrcaSlicer_Windows_V*_portable' | head -1)
+          installer=$(find artifacts -type f -name 'OrcaSlicer*.exe' -not -path "$portable/*" | head -1)
+          test -n "$portable" && test -n "$installer"
+          (cd "$portable" && zip -qr "$GITHUB_WORKSPACE/out/OrcaSlicer_Windows_fm-${short}_portable.zip" .)
+          cp "$installer" "out/OrcaSlicer_Windows_Installer_fm-${short}.exe"
+          ls -l out
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.base.outputs.tag }}
+          BASE: ${{ steps.base.outputs.base }}
+          VERSION: ${{ steps.base.outputs.version }}
+        run: |
+          cat > notes.md <<NOTES
+          OrcaSlicer $VERSION with the shared filament matcher, built on upstream [\`${BASE:0:10}\`](https://github.com/OrcaSlicer/OrcaSlicer/commit/$BASE).
+
+          - Upstream base: OrcaSlicer/OrcaSlicer@$BASE
+          - Fork commit: $GITHUB_SHA
+          - Built: $(date -u +'%Y-%m-%d %H:%M UTC')
+
+          The Windows installer is not code-signed. SmartScreen warns about it: choose **More info**, then **Run anyway**. Smart App Control blocks unsigned programs outright.
+          NOTES
+          gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" out/* --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md --latest
