@@ -1,6 +1,7 @@
 #ifndef __MOONRAKER_PRINTER_AGENT_HPP__
 #define __MOONRAKER_PRINTER_AGENT_HPP__
 
+#include "FilamentMatcher.hpp"
 #include "IPrinterAgent.hpp"
 #include "bambu_networking.hpp"
 
@@ -81,6 +82,9 @@ public:
     static std::string safe_array_string(const nlohmann::json& arr, int idx);
     static int safe_array_int(const nlohmann::json& arr, int idx);
 
+    static FilamentMatchInput lane_match_input(const nlohmann::json& lane);
+    static FilamentMatchInput hh_gate_match_input(const nlohmann::json& mmu, int gate);
+
 protected:
     struct MoonrakerDeviceInfo
     {
@@ -118,11 +122,14 @@ protected:
                                               // Used when it holds two or more; otherwise tray_color is the only one.
         bool        colors_gradient = false;  // With tray_colors: blend them as a gradient instead of drawing segments
         std::string tray_info_idx;       // Filament ID (optional)
+        std::string matched_preset_name; // Optional; tray_info_idx is shared, so cannot name a preset
         int         bed_temp = 0;        // Optional
         int         nozzle_temp = 0;     // Optional
     };
 
-    // Build ams JSON and call parser
+    // The trays in the BBL print-report format DevFilaSystemParser::ParseV1_0 reads
+    nlohmann::json ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays) const;
+    // Parses ams_payload() into this printer's MachineObject
     void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays);
     // Name shown for a filament unit, or empty for the AMS Lite name
     virtual std::string ams_unit_name(int /*ams_id*/) const { return {}; }
@@ -147,7 +154,7 @@ protected:
     mutable std::recursive_mutex       state_mutex;
 
     // Helpers
-    bool        is_numeric(const std::string& value);
+    static bool is_numeric(const std::string& value);
     std::string normalize_base_url(bool use_ssl, const std::string& host, const std::string& port);
     std::string sanitize_filename(const std::string& filename);
     std::string join_url(const std::string& base_url, const std::string& path) const;
@@ -158,9 +165,6 @@ protected:
 
     // Trim whitespace and convert to uppercase
     static std::string trim_and_upper(const std::string& input);
-
-    // Map filament type to OrcaFilamentLibrary preset ID for AMS sync compatibility
-    static std::string map_filament_type_to_generic_id(const std::string& filament_type);
 
 private:
     int handle_request(const std::string& dev_id, const std::string& json_str);

@@ -1,4 +1,5 @@
 #include "QidiPrinterAgent.hpp"
+#include "FilamentMatcher.hpp"
 #include "Http.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 #include "IPrinterAgent.hpp"
@@ -16,44 +17,13 @@
 #include <cctype>
 #include "libslic3r/Preset.hpp"
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace Slic3r {
-
-namespace {
-
-// Check whether any visible, compatible base preset in the collection has the given filament_id.
-bool has_visible_base_preset(const PresetCollection& filaments, const std::string& filament_id)
-{
-    for (const auto& p : filaments.get_presets()) {
-        if (p.is_visible && p.is_compatible
-            && filaments.get_preset_base(p) == &p
-            && p.filament_id == filament_id)
-            return true;
-    }
-    return false;
-}
-
-// Find the filament_id of the visible, compatible base preset with the slot's filament name and type, or "" if none.
-std::string find_filament_id_by_name(const PresetCollection& filaments, const std::string& filament_name, const std::string& filament_type)
-{
-    // Numeric-slot firmware reports no name, so nothing can match
-    if (filament_name.empty())
-        return "";
-    for (const auto& p : filaments.get_presets()) {
-        if (p.is_visible && p.is_compatible
-            && filaments.get_preset_base(p) == &p
-            && !p.filament_id.empty()
-            && QidiPrinterAgent::preset_matches_slot(p.name, p.config.opt_string("filament_type", 0u), filament_name, filament_type))
-            return p.filament_id;
-    }
-    return "";
-}
-
-} // anonymous namespace
 
 const std::string QidiPrinterAgent_VERSION = "0.0.1";
 
@@ -226,28 +196,10 @@ bool QidiPrinterAgent::fetch_slot_info(const std::string&        base_url,
     trays.clear();
     trays.reserve(max_slots);
 
-    // Lambda to build setting_id from slot data
-    auto build_setting_id = [&](int filament_type_idx, int vendor_type, const std::string& tray_type) {
-        const int vendor = (vendor_type == 1) ? 1 : 0;
-        if (is_numeric(series_id) && filament_type_idx > 0) {
-            return "QD_" + series_id + "_" + std::to_string(vendor) + "_" + std::to_string(filament_type_idx);
-        }
-        return map_filament_type_to_setting_id(tray_type);
-    };
-
     for (int i = 0; i < max_slots; ++i) {
         AmsTrayData tray;
         tray.slot_index = i;
 
-        // Read slot variables. Newer firmware stores a hex color list and a material id instead of dictionary
-        // indexes, and only in the slots it has rewritten, so each slot is checked for both forms.
-        const auto color_value    = variables.value("color_slot" + std::to_string(i), nlohmann::json(1));
-        const auto filament_value = variables.value("filament_slot" + std::to_string(i), nlohmann::json(1));
-        const int color_index     = color_value.is_number() ? color_value.get<int>() : 0;
-        const int filament_type   = filament_value.is_number() ? filament_value.get<int>() : 0;
-        const int vendor_type     = variables.value("vendor_slot" + std::to_string(i), 0);
-
-        // Check filament presence via runout sensor
         std::string box_stepper_key = "box_stepper slot" + std::to_string(i);
         tray.has_filament = false;
         if (status.contains(box_stepper_key)) {
@@ -259,58 +211,15 @@ bool QidiPrinterAgent::fetch_slot_info(const std::string&        base_url,
         }
 
         if (tray.has_filament) {
-            // Look up filament type name from dictionary
-            std::string filament_name = "PLA";
-            auto filament_it = dict.filaments.find(filament_type);
-            if (filament_it != dict.filaments.end()) {
-                filament_name = filament_it->second;
-            }
-            // Newer firmware reports the slot's material, vendor and product name in multi_color_controller
-            std::string box_filament_name;
-            std::string box_filament_type; // Raw type (e.g. "PETG-CF"), before normalize_filament_type
-            if (filament_value.is_string()) {
-                const std::string field_prefix = "/multi_color_controller/box/box" + std::to_string(i / 4) +
-                                                 "_filament_info_" + std::to_string(i % 4) + "_";
-                auto box_field = [&](const std::string& field) {
-                    const nlohmann::json::json_pointer ptr(field_prefix + field);
-                    return status.contains(ptr) && status[ptr].is_string() ? status[ptr].get<std::string>() : std::string();
-                };
-                const nlohmann::json::json_pointer decoded_type(field_prefix + "filament_type");
-                if (status.contains(decoded_type) && status[decoded_type].is_string()) {
-                    box_filament_type = status[decoded_type].get<std::string>();
-                    filament_name     = box_filament_type;
-                }
-                const std::string vendor = box_field("vendor_str");
-                const std::string product = box_field("filament_str");
-                if (!vendor.empty() && !product.empty())
-                    box_filament_name = vendor + " " + product; // e.g. "QIDI PETG Tough"
-            }
-            tray.tray_type = normalize_filament_type(filament_name);
+            auto* preset_bundle = GUI::wxGetApp().preset_bundle;
+            const PresetCollection* filaments = preset_bundle ? &preset_bundle->filaments : nullptr;
+            const FilamentMatchInput input = slot_match_input(dict, series_id, variables, status, i, filaments);
+            tray.tray_type  = input.tray_type;
+            tray.tray_color = input.color.empty() ? "FFFFFFFF" : input.color;
 
-            // Try the preset named after the slot's filament, then the Qidi-specific setting ID; fall back to visible preset by type
-            std::string setting_id = build_setting_id(filament_type, vendor_type, tray.tray_type);
-            auto* bundle = GUI::wxGetApp().preset_bundle;
-            if (!bundle) {
-                tray.tray_info_idx = setting_id;
-            } else if (auto id = find_filament_id_by_name(bundle->filaments, box_filament_name, box_filament_type); !id.empty()) {
-                tray.tray_info_idx = id;
-            } else if (!setting_id.empty() && has_visible_base_preset(bundle->filaments, setting_id)) {
-                tray.tray_info_idx = setting_id;
-            } else {
-                tray.tray_info_idx = bundle->filaments.filament_id_by_type(tray.tray_type);
-                if (tray.tray_info_idx.empty())
-                    tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
-            }
-
-            // Look up color from dictionary
-            auto color_it = dict.colors.find(color_index);
-            if (color_value.is_array() && !color_value.empty() && color_value[0].is_string()) {
-                tray.tray_color = color_value[0].get<std::string>();
-            } else if (color_it != dict.colors.end()) {
-                tray.tray_color = color_it->second;
-            } else {
-                tray.tray_color = "FFFFFFFF";
-            }
+            const auto match = FilamentMatcher::resolve(filaments, input);
+            tray.tray_info_idx       = match.filament_id;
+            tray.matched_preset_name = match.preset_name;
         }
 
         trays.push_back(tray);
@@ -357,12 +266,78 @@ bool QidiPrinterAgent::fetch_filament_dict(const std::string& base_url,
         return false;
     }
 
-    dict.colors.clear();
-    dict.filaments.clear();
-    parse_ini_section(response_body, "colordict", dict.colors);
-    parse_filament_sections(response_body, dict.filaments);
-
+    dict = parse_filament_dict(response_body);
     return !dict.colors.empty();
+}
+
+QidiPrinterAgent::QidiFilamentDict QidiPrinterAgent::parse_filament_dict(const std::string& content)
+{
+    QidiFilamentDict dict;
+    parse_ini_section(content, "colordict", dict.colors);
+    parse_filament_sections(content, dict.filaments);
+    parse_ini_section(content, "vendor_list", dict.vendors);
+    return dict;
+}
+
+FilamentMatchInput QidiPrinterAgent::slot_match_input(const QidiFilamentDict& dict,
+                                                      const std::string&      series_id,
+                                                      const nlohmann::json&   variables,
+                                                      const nlohmann::json&   status,
+                                                      int                     slot,
+                                                      const PresetCollection* filaments)
+{
+    const std::string n              = std::to_string(slot);
+    const auto        filament_value = variables.value("filament_slot" + n, nlohmann::json(1));
+    const auto        color_value    = variables.value("color_slot" + n, nlohmann::json(1));
+
+    FilamentMatchInput input;
+    // Hand-authored ids carry the printer's numeric series ("QD_1_0_52"); without one there is no prefix.
+    input.prefix = is_numeric(series_id) ? "QD_" + series_id : std::string();
+
+    std::string type = "PLA";
+    if (filament_value.is_string()) {
+        // Newer firmware stores QIDI's material code ("QFG03"), which no preset carries, and reports the
+        // vendor, product and type it stands for in multi_color_controller. It no longer writes the
+        // slot's vendor index, so a value left there by older firmware is not read.
+        const std::string field_prefix = "/multi_color_controller/box/box" + std::to_string(slot / 4) + "_filament_info_" +
+                                         std::to_string(slot % 4) + "_";
+        auto box_field = [&](const char* field) -> std::optional<std::string> {
+            const nlohmann::json::json_pointer ptr(field_prefix + field);
+            if (status.contains(ptr) && status[ptr].is_string())
+                return status[ptr].get<std::string>();
+            return std::nullopt;
+        };
+        if (auto reported = box_field("filament_type"))
+            type = *reported;
+        input.vendor_name   = box_field("vendor_str").value_or(std::string());
+        input.filament_name = box_field("filament_str").value_or(std::string());
+    } else {
+        const auto vendor_value = variables.value("vendor_slot" + n, nlohmann::json(0));
+        input.vendor_type       = vendor_value.is_number() ? vendor_value.get<int>() : 0;
+        input.filament_idx      = filament_value.is_number() ? filament_value.get<int>() : 0;
+        if (const auto it = dict.vendors.find(input.vendor_type); it != dict.vendors.end())
+            input.vendor_name = it->second;
+        if (const auto it = dict.filaments.find(input.filament_idx); it != dict.filaments.end()) {
+            type                = it->second;
+            input.filament_name = it->second;
+        }
+    }
+    input.tray_type = slot_tray_type(filaments, type);
+
+    // Newer firmware stores a hex color list, older firmware an index into the dictionary's colors.
+    if (color_value.is_array() && !color_value.empty() && color_value[0].is_string()) {
+        input.color = color_value[0].get<std::string>();
+    } else if (const auto it = dict.colors.find(color_value.is_number() ? color_value.get<int>() : 0); it != dict.colors.end()) {
+        input.color = it->second;
+    }
+    return input;
+}
+
+std::string QidiPrinterAgent::slot_tray_type(const PresetCollection* filaments, const std::string& filament_name)
+{
+    // A type the profiles define keeps a composite ("PLA-CF") from collapsing onto PLA.
+    const std::string type = filaments ? FilamentMatcher::resolve_filament_type(*filaments, filament_name) : std::string();
+    return type.empty() ? normalize_filament_type(filament_name) : type;
 }
 
 void QidiPrinterAgent::parse_ini_section(const std::string& content, const std::string& section_name, std::map<int, std::string>& result)
@@ -433,41 +408,6 @@ void QidiPrinterAgent::parse_filament_sections(const std::string& content, std::
             }
         }
     }
-}
-
-bool QidiPrinterAgent::preset_matches_slot(const std::string& preset_name,
-                                           const std::string& preset_type,
-                                           const std::string& slot_name,
-                                           const std::string& slot_type)
-{
-    if (slot_name.empty() || slot_type.empty())
-        return false;
-    // Never sync a preset for a different material, even when the names agree
-    if (!boost::iequals(boost::trim_copy(preset_type), boost::trim_copy(slot_type)))
-        return false;
-    // Drop the "@<printer> <nozzle>" suffix that per-printer system presets carry
-    std::string bare = preset_name.substr(0, preset_name.find('@'));
-    boost::trim(bare);
-    return boost::iequals(bare, boost::trim_copy(slot_name));
-}
-
-std::string QidiPrinterAgent::map_filament_type_to_setting_id(const std::string& filament_type)
-{
-    const std::string upper = trim_and_upper(filament_type);
-
-    if (upper == "PLA") {
-        return "QD_1_0_1";
-    }
-    if (upper == "ABS") {
-        return "QD_1_0_11";
-    }
-    if (upper == "PETG") {
-        return "QD_1_0_41";
-    }
-    if (upper == "TPU") {
-        return "QD_1_0_50";
-    }
-    return "";
 }
 
 std::string QidiPrinterAgent::normalize_model_key(std::string value)

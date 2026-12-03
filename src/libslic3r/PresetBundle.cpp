@@ -4544,6 +4544,51 @@ static void warn_ambiguous_filament_id_match(const PresetCollection &filaments, 
                                    << "\", also matches " << others;
 }
 
+// Orca: the eligible preset a tray names (a compatible one by default), or null: preferred over a
+// filament_id lookup, as ids are shared across products and by every copy of a preset.  The name
+// compares exactly, else regardless of case when only one eligible preset answers so, as a printer
+// or plugin may report it in its own spelling.
+static const Preset *find_matched_ams_preset(const PresetCollection                &filaments,
+                                             const DynamicPrintConfig                &tray,
+                                             const std::function<bool(const Preset &)> &eligible = [](const Preset &p) { return p.is_compatible; })
+{
+    const std::string name = tray.has("matched_preset_name") ? tray.opt_string("matched_preset_name", 0u) : std::string();
+    return name.empty() ? nullptr : filaments.find_preset_any_case(name, eligible);
+}
+
+static const Preset *find_base_preset_by_id(const PresetCollection &filaments, const std::string &filament_id)
+{
+    const auto iter = std::find_if(filaments.begin(), filaments.end(), [&filaments, &filament_id](const Preset &f) {
+        return f.is_compatible && filaments.get_preset_base(f) == &f && f.filament_id == filament_id;
+    });
+    warn_ambiguous_filament_id_match(filaments, iter, filament_id);
+    return iter == filaments.end() ? nullptr : &*iter;
+}
+
+const Preset *PresetBundle::ams_tray_preset(const DynamicPrintConfig &tray) const
+{
+    if (const Preset *named = find_matched_ams_preset(filaments, tray))
+        return named;
+    return find_base_preset_by_id(filaments, tray.opt_string("filament_id", 0u));
+}
+
+const Preset *PresetBundle::calibration_preset_for_tray(const DynamicPrintConfig &tray) const
+{
+    const std::string filament_id = tray.opt_string("filament_id", 0u);
+    auto find = [this](auto pred) -> const Preset * {
+        for (const Preset &f : filaments.get_presets())
+            if (calibrate_filaments.count(&f) != 0 && pred(f))
+                return &f;
+        return nullptr;
+    };
+    // Calibration offers the presets of the printer it calibrates, which need not be the plater's.
+    if (const Preset *named = find_matched_ams_preset(filaments, tray, [this](const Preset &p) { return calibrate_filaments.count(&p) != 0; }))
+        return named;
+    if (const Preset *p = find([&filament_id](const Preset &f) { return f.is_system && f.filament_id == filament_id; }))
+        return p;
+    return find([&filament_id](const Preset &f) { return !f.is_system && f.filament_id == filament_id; });
+}
+
 void PresetBundle::get_ams_cobox_infos(AMSComboInfo& combox_info)
 {
     combox_info.clear();
@@ -4564,9 +4609,9 @@ void PresetBundle::get_ams_cobox_infos(AMSComboInfo& combox_info)
             combox_info.ams_names.push_back(ams_name);
             continue;
         }
-        auto iter = std::find_if(filaments.begin(), filaments.end(),
-                                 [this, &filament_id](auto &f) { return f.is_compatible && filaments.get_preset_base(f) == &f && f.filament_id == filament_id; });
-        warn_ambiguous_filament_id_match(filaments, iter, filament_id);
+        // Orca: the preset sync_ams_list() will load.
+        const Preset *named = ams_tray_preset(ams);
+        auto          iter  = named == nullptr ? filaments.end() : std::find_if(filaments.begin(), filaments.end(), [named](const Preset &f) { return &f == named; });
         if (iter == filaments.end()) {
             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
             auto filament_type = ams.opt_string("filament_type", 0u);
@@ -4618,6 +4663,9 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
     };
     auto is_double_extruder = get_printer_extruder_count() == 2;
     std::vector<AmsInfo> ams_infos;
+    // Orca: presets picked by the name the filament matcher gave, and those some slot reached otherwise.
+    std::set<std::string> matched_by_name;
+    std::set<std::string> matched_otherwise;
     int                  index = 0;
     for (auto &entry : filament_ams_list) {
         auto & ams = entry.second;
@@ -4666,10 +4714,18 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         }
         bool has_type = false;
         auto filament_type = ams.opt_string("filament_type", 0u);
-        auto iter = std::find_if(filaments.begin(), filaments.end(), [this, &filament_id, &has_type, filament_type](auto &f) {
-            has_type |= f.config.opt_string("filament_type", 0u) == filament_type;
-            return f.is_compatible && filaments.get_preset_base(f) == &f && f.filament_id == filament_id; });
-        warn_ambiguous_filament_id_match(filaments, iter, filament_id);
+        const Preset *named   = find_matched_ams_preset(filaments, ams);
+        const bool    by_name = named != nullptr;
+        auto          iter    = filaments.end();
+        if (by_name) {
+            matched_by_name.insert(named->name);
+            iter = std::find_if(filaments.begin(), filaments.end(), [named](const Preset &f) { return &f == named; });
+        } else {
+            iter = std::find_if(filaments.begin(), filaments.end(), [this, &filament_id, &has_type, filament_type](auto &f) {
+                has_type |= f.config.opt_string("filament_type", 0u) == filament_type;
+                return f.is_compatible && filaments.get_preset_base(f) == &f && f.filament_id == filament_id; });
+            warn_ambiguous_filament_id_match(filaments, iter, filament_id);
+        }
         if (iter == filaments.end()) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
             if (!filament_type.empty()) {
@@ -4738,6 +4794,8 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                                                         L("The filament model is unknown. A random filament preset will be used.")));
             filament_id = iter->filament_id;
         }
+        if (!by_name)
+            matched_otherwise.insert(iter->name);
         ams_filament_presets.push_back(iter->name);
         ams_filament_colors.push_back(filament_color);
         ams_filament_color_types.push_back(filament_color_type);
@@ -4809,11 +4867,27 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
     // A slot whose current preset is a compatible user preset for the filament the sync picked keeps
     // that preset and its overrides, so the sync updates the tray metadata only. User presets carry
     // their system parent's filament_id.
-    auto synced_preset_name = [this](const std::string &current_name, const std::string &ams_name) -> std::string {
+    // Orca: when the matcher named the preset, the slot keeps a preset of the same product, since
+    // which of a product's presets the matcher prefers is a guess; sharing the id is not enough. Two
+    // presets are one product when they share a shipped base, vendor and type: copies of one Generic
+    // preset are often set up for different brands.
+    auto same_product = [this](const Preset &a, const Preset &b) {
+        const Preset *base = filaments.get_preset_base(a);
+        return base != nullptr && base == filaments.get_preset_base(b) &&
+               a.config.opt_string("filament_vendor", 0u) == b.config.opt_string("filament_vendor", 0u) &&
+               a.config.opt_string("filament_type", 0u) == b.config.opt_string("filament_type", 0u);
+    };
+    // The sync tracks presets, not slots, so a preset one slot reached by name and another by id takes
+    // the id rule, which keeps more of the user's presets.
+    auto synced_preset_name = [this, &matched_by_name, &matched_otherwise, &same_product](const std::string &current_name, const std::string &ams_name) -> std::string {
         const Preset *current = filaments.find_preset(current_name, false);
         const Preset *synced  = filaments.find_preset(ams_name, false);
-        return current && synced && !current->is_system && current->is_compatible &&
-               !synced->filament_id.empty() && current->filament_id == synced->filament_id ? current_name : ams_name;
+        if (!(current && synced && current->is_compatible))
+            return ams_name;
+        if (matched_by_name.count(ams_name) != 0 && matched_otherwise.count(ams_name) == 0)
+            return same_product(*current, *synced) ? current_name : ams_name;
+        return !current->is_system && !synced->filament_id.empty() && current->filament_id == synced->filament_id
+                   ? current_name : ams_name;
     };
 
     if (color_only) {

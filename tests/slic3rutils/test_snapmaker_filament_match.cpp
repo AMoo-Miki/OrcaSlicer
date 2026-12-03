@@ -1,11 +1,14 @@
 #include <algorithm>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <string>
 #include <vector>
 
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "slic3r/Utils/FilamentMatcher.hpp"
 #include "slic3r/Utils/SnapmakerPrinterAgent.hpp"
 
 using namespace Slic3r;
@@ -30,12 +33,13 @@ struct FilamentSpec
     const char *vendor;
     const char *colour;        // "#RRGGBB", as a profile stores it
     const char *inherits = ""; // non-empty makes this a derived user preset
+    bool        in_bundle = false; // shipped in the Snapmaker bundle
 };
 
 // Load the specs into the collection, then stamp the fields the matcher reads. Done in a second
 // pass because load_preset() keeps m_presets sorted, so a reference taken during the first pass
 // can be left dangling by a later load.
-void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &specs)
+void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &specs, const VendorProfile &bundle)
 {
     for (const FilamentSpec &spec : specs) {
         DynamicPrintConfig config(filaments.default_preset().config);
@@ -51,6 +55,7 @@ void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &spec
         if (spec == specs.end())
             continue;
         it->filament_id   = spec->filament_id;
+        it->vendor        = spec->in_bundle ? &bundle : nullptr;
         it->is_system     = std::string(spec->inherits).empty();
         it->is_default    = false;
         it->is_visible    = true;
@@ -58,13 +63,21 @@ void populate(PresetCollection &filaments, const std::vector<FilamentSpec> &spec
     }
 }
 
+FilamentMatcher::FilamentMatchResult match_result(const std::vector<FilamentSpec> &specs, const std::string &vendor,
+                                                  const std::string &type, const std::string &sub_type,
+                                                  const std::string &colour)
+{
+    FilamentTestCollection filaments;
+    VendorProfile          bundle("Snapmaker");
+    bundle.name = "Snapmaker";
+    populate(filaments, specs, bundle);
+    return SnapmakerPrinterAgent::match_filament(&filaments, vendor, type, sub_type, colour);
+}
+
 std::string match(const std::vector<FilamentSpec> &specs, const std::string &vendor,
                   const std::string &type, const std::string &sub_type, const std::string &colour)
 {
-    FilamentTestCollection filaments;
-    populate(filaments, specs);
-    return SnapmakerPrinterAgent::find_closest_color_preset_by_vendor_and_type(filaments, vendor, type, sub_type,
-                                                                               colour);
+    return match_result(specs, vendor, type, sub_type, colour).filament_id;
 }
 
 // Two variants of the same vendor and type, as the U1 profiles ship them: the variant lives in the
@@ -86,12 +99,12 @@ TEST_CASE("A spool's sub type beats a closer colour", "[Snapmaker]")
     CHECK(match(pla_variants, "Snapmaker", "PLA", "", "102030FF") == "PLA-BASIC");
 }
 
-// Orca: the printer sends an empty colour for a spool with no tag, and std::stoul threw on it.
-TEST_CASE("An unusable spool colour returns no match instead of throwing", "[Snapmaker]")
+// Orca: the printer sends an empty colour for a spool with no tag.
+TEST_CASE("An unusable spool colour still matches by sub type instead of throwing", "[Snapmaker]")
 {
-    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "").empty());
-    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "not-a-colour").empty());
-    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "#").empty());
+    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "") == "PLA-MATTE");
+    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "not-a-colour") == "PLA-MATTE");
+    CHECK(match(pla_variants, "Snapmaker", "PLA", "Matte", "#") == "PLA-MATTE");
 }
 
 // Orca: a tag's vendor field and a profile's filament_vendor rarely agree exactly. The match is
@@ -116,11 +129,40 @@ TEST_CASE("Vendor matching ignores case and accepts a product name in the vendor
     CHECK(match(anycubic, "Anycubic PLA Basic", "PLA", "", "F0A0B0FF") == "ANY-BASIC");
 }
 
-// Orca: a finish lives in the preset name - only a handful of profiles put it in filament_type,
-// and first_visible_idx_by_type() strips anything after the first space - so the name match is
-// what finds it. A silk spool takes the silk preset however far its colour is, and when the
-// vendor ships none it falls back to that vendor's nearest preset rather than to no match:
-// sync_ams_list() reads an empty filament_id as an empty slot, which drops the spool entirely.
+// Orca: the vendor's own Generic presets say "Generic" as their vendor, not "Snapmaker".
+TEST_CASE("A plain vendor tag reaches the vendor's own Generic presets", "[Snapmaker]")
+{
+    const std::vector<FilamentSpec> u1{
+        {"Snapmaker PLA Basic",  "PLA-BASIC", "PLA", "Snapmaker", "#102030"},
+        {"Generic PLA Silk @U1", "PLA-SILK",  "PLA", "Generic",   "#F0A0B0", "", /*in_bundle=*/true},
+    };
+    CHECK(match(u1, "Snapmaker", "PLA", "", "F0A0B0FF") == "PLA-SILK");
+}
+
+// Orca: the vendor's Generic presets answer to it only through its bundle, so where colour does not
+// decide, the preset it put its own name on comes first, though "Generic" sorts ahead.
+TEST_CASE("A plain vendor tag prefers the vendor's own preset to its Generic one", "[Snapmaker]")
+{
+    const std::vector<FilamentSpec> u1{
+        {"Generic PLA @U1",   "PLA-GENERIC", "PLA", "Generic",   "", "", /*in_bundle=*/true},
+        {"Snapmaker PLA @U1", "PLA-BASIC",   "PLA", "Snapmaker", "", "", /*in_bundle=*/true},
+    };
+    CHECK(match(u1, "Snapmaker", "PLA", "", "102030FF") == "PLA-BASIC");
+}
+
+// Orca: the vendor stands in for a missing sub type as the name, but names no product, so an id
+// authored for the vendor and type comes before the vendor's presets, even one of the spool's colour.
+TEST_CASE("A plain vendor tag reaches an id authored for the vendor and type", "[Snapmaker]")
+{
+    const std::vector<FilamentSpec> authored{
+        {"Custom Spool",        "Snapmaker_PLA", "PLA", "Other",     "#102030"},
+        {"Snapmaker PLA Basic", "PLA-BASIC",     "PLA", "Snapmaker", "#102030"},
+        {"Generic PLA",         "PLA-GENERIC",   "PLA", "Generic",   "#102030"},
+    };
+    CHECK(match(authored, "Snapmaker", "PLA", "", "102030FF") == "Snapmaker_PLA");
+}
+
+// Orca: a finish lives in the preset name - only a handful of profiles put it in filament_type.
 TEST_CASE("A finish sub type is preferred, and falls back within the vendor", "[Snapmaker]")
 {
     // Basic is an exact colour match and still loses to the Silk preset the spool asks for.
@@ -196,12 +238,12 @@ TEST_CASE("A CF sub type stays a preference once the type carries the fibre", "[
 }
 
 // Orca: a profile with no declared colour used to score as black, which let it win every dark
-// spool and beat profiles that do declare a colour. It is now unranked - a last resort only.
+// spool and beat profiles that do declare a colour. It sits out the colour ranking instead.
 TEST_CASE("A preset with no colour is unranked, not black", "[Snapmaker]")
 {
     const std::vector<FilamentSpec> mixed{
         {"Snapmaker PETG Clear", "PETG-CLEAR", "PETG", "Snapmaker", "#FFFFFF"},
-        {"Snapmaker PETG",       "PETG-PLAIN", "PETG", "Snapmaker", ""},
+        {"Snapmaker PETG Basic", "PETG-BASIC", "PETG", "Snapmaker", ""},
     };
     // A dark spool: black would be the closer match, but the colourless preset cannot be ranked.
     CHECK(match(mixed, "Snapmaker", "PETG", "", "292929FF") == "PETG-CLEAR");
@@ -214,49 +256,39 @@ TEST_CASE("A preset with no colour is unranked, not black", "[Snapmaker]")
     CHECK(match(colourless, "Snapmaker", "PETG", "", "292929FF") == "PETG-PLAIN");
 }
 
-// Orca: Orca ships U1-compatible presets for a handful of vendors, so a spool from any other
-// brand finds nothing in the vendor pass. Orca's own Generic presets cover the sub types the U1
-// sees and carry no other brand's temperatures or flow, so they are the fallback - ahead of the
-// caller's filament_id_by_type(), which ignores the sub type entirely.
-TEST_CASE("A spool from an unknown vendor falls back to a Generic preset", "[Snapmaker]")
+// Orca: a colour only ranks presets that claim as much of the spool, so a plain PETG spool takes the
+// plain preset over a coloured variant of a product it never reported.
+TEST_CASE("A colourless plain preset beats a coloured variant the spool did not report", "[Snapmaker]")
 {
-    const std::vector<FilamentSpec> library{
-        {"Generic PLA",      "PLA-GENERIC", "PLA", "Generic", "#102030"},
-        {"Generic PLA Silk", "PLA-SILK",    "PLA", "Generic", "#F0A0B0"},
+    const std::vector<FilamentSpec> plain_and_variant{
+        {"Snapmaker PETG Tough", "PETG-TOUGH", "PETG", "Snapmaker", "#FFFFFF"},
+        {"Snapmaker PETG",       "PETG-PLAIN", "PETG", "Snapmaker", ""},
     };
-    // Nothing carries the spool's vendor, and the plain preset is the exact colour match, so only
-    // the sub type can decide it.
-    CHECK(match(library, "Polar Filament", "PLA", "Silk", "102030FF") == "PLA-SILK");
-    // With no sub type the Generic preset of the type is taken, rather than whichever preset
-    // filament_id_by_type() happens to find first.
-    CHECK(match(library, "Polar Filament", "PLA", "", "102030FF") == "PLA-GENERIC");
-    // Within the sub type, colour still ranks.
-    const std::vector<FilamentSpec> two_silks{
-        {"Generic PLA",         "PLA-GENERIC", "PLA", "Generic", "#102030"},
-        {"Generic PLA Silk",    "PLA-SILK",    "PLA", "Generic", "#F0A0B0"},
-        {"Generic PLA Silk HF", "PLA-SILK-HF", "PLA", "Generic", "#102030"},
-    };
-    CHECK(match(two_silks, "Polar Filament", "PLA", "Silk", "102030FF") == "PLA-SILK-HF");
+    CHECK(match(plain_and_variant, "Snapmaker", "PETG", "", "FEFEFEFF") == "PETG-PLAIN");
 }
 
-// Orca: the fallback pass looks at Generic presets only. An unknown brand's Matte spool taking
-// "Snapmaker PLA Matte", or a user's Matte preset from a third brand, would print with that
-// brand's temperatures and flow, which is worse than a plain profile that carries nobody's.
-TEST_CASE("The Generic pass ignores other brands' presets", "[Snapmaker]")
+// Orca: a spool's brand is its identity. With no preset of that brand, neither a Generic preset nor
+// another brand's, which would print with that brand's temperatures and flow, answers for it: the
+// slot is left for the user.
+TEST_CASE("A spool from a vendor with no preset of its own is left unselected", "[Snapmaker]")
 {
-    const std::vector<FilamentSpec> other_brand{
-        {"Generic PLA",         "PLA-GENERIC", "PLA", "Generic",   "#102030"},
-        {"Snapmaker PLA Matte", "SM-MATTE",    "PLA", "Snapmaker", "#F0A0B0"},
+    const std::vector<FilamentSpec> others{
+        {"Generic PLA",         "PLA-GENERIC", "PLA",    "Generic",   "#102030"},
+        {"Generic PLA Silk",    "PLA-SILK",    "PLA",    "Generic",   "#F0A0B0"},
+        {"Snapmaker PLA Matte", "SM-MATTE",    "PLA",    "Snapmaker", "#F0A0B0"},
+        {"QIDI PPS-GF",         "PPS-GF",      "PPS-GF", "QIDI",      "#102030"},
     };
-    // The Snapmaker preset names the sub type and matches the colour exactly, and still loses.
-    CHECK(match(other_brand, "Anycubic", "PLA", "Matte", "F0A0B0FF") == "PLA-GENERIC");
+    struct Spool
+    {
+        std::string type, sub_type, colour;
+    };
+    const Spool spool = GENERATE(Spool{"PLA", "", "102030FF"}, Spool{"PLA", "Silk", "F0A0B0FF"}, Spool{"PLA", "Matte", "F0A0B0FF"},
+                                 Spool{"PLA", "Pure", "102030FF"}, Spool{"PPS-GF", "GF", "102030FF"});
+    CAPTURE(spool.type, spool.sub_type);
 
-    // A Generic preset that does name the finish is taken, however far its colour.
-    const std::vector<FilamentSpec> generic_matte{
-        {"Generic PLA",       "PLA-GENERIC", "PLA", "Generic", "#102030"},
-        {"Generic PLA Matte", "PLA-MATTE",   "PLA", "Generic", "#F0A0B0"},
-    };
-    CHECK(match(generic_matte, "Anycubic", "PLA", "Matte", "102030FF") == "PLA-MATTE");
+    const auto r = match_result(others, "Polar Filament", spool.type, spool.sub_type, spool.colour);
+    CHECK(r.filament_id.empty());
+    CHECK(r.preset_name.empty());
 }
 
 // Orca: a tag that reports no vendor matches no profile's filament_vendor, so the vendor pass
@@ -268,37 +300,25 @@ TEST_CASE("A tag with no vendor does not match every vendor", "[Snapmaker]")
         {"Generic PLA",      "PLA-GENERIC", "PLA", "Generic",   "#102030"},
         {"Snapmaker PLA",    "SM-PLA",      "PLA", "Snapmaker", "#102030"},
         {"Generic PLA Silk", "PLA-SILK",    "PLA", "Generic",   "#F0A0B0"},
+        {"QIDI PPS-GF",      "PPS-GF",      "PPS-GF", "QIDI",   "#102030"},
     };
     // The Snapmaker preset is an equally exact colour match and is never considered.
     CHECK(match(library, "", "PLA", "", "102030FF") == "PLA-GENERIC");
     // A vendorless tag that does name a sub type still reaches it through the Generic pass.
     CHECK(match(library, "", "PLA", "Silk", "102030FF") == "PLA-SILK");
+    // With no Generic preset of the type, a brand's preset is no answer either.
+    CHECK(match_result(library, "", "PPS-GF", "GF", "102030FF").preset_name.empty());
 }
 
-// Orca: the Generic pass only helps for a type Orca ships a Generic preset of. For any other
-// type the slot falls through to the caller's type-only lookup, as it did before - an unrelated
-// vendor's filament is never dragged in.
-TEST_CASE("A type with no Generic preset falls through", "[Snapmaker]")
-{
-    const std::vector<FilamentSpec> library{
-        {"Generic PLA", "PLA-GENERIC", "PLA",    "Generic", "#102030"},
-        {"QIDI PPS-GF", "PPS-GF",      "PPS-GF", "QIDI",    "#102030"},
-    };
-    CHECK(match(library, "Polar Filament", "PPS-GF", "GF", "102030FF").empty());
-    // A sub type no preset carries is still only a preference, so the plain Generic preset of the
-    // type is taken.
-    CHECK(match(library, "Polar Filament", "PLA", "Pure", "102030FF") == "PLA-GENERIC");
-}
-
-// Orca: sync_ams_list() resolves a filament_id to the first base preset carrying it, so a derived
-// user copy can never be loaded and must not win the match - even with an exact colour.
-TEST_CASE("A derived user preset never wins the match", "[Snapmaker]")
+// Orca: a user copy shares its parent's filament_id; only the matched name tells them apart.
+TEST_CASE("A derived user preset is matched like any other", "[Snapmaker]")
 {
     const std::vector<FilamentSpec> with_copy{
         {"Snapmaker PLA Basic",      "PLA-BASIC", "PLA", "Snapmaker", "#F0A0B0"},
-        {"Snapmaker PLA Basic copy", "PLA-COPY",  "PLA", "Snapmaker", "#102030", "Snapmaker PLA Basic"},
+        {"Snapmaker PLA Basic copy", "PLA-BASIC", "PLA", "Snapmaker", "#102030", "Snapmaker PLA Basic"},
     };
-    CHECK(match(with_copy, "Snapmaker", "PLA", "", "102030FF") == "PLA-BASIC");
+    CHECK(match_result(with_copy, "Snapmaker", "PLA", "", "102030FF").preset_name == "Snapmaker PLA Basic copy");
+    CHECK(match_result(with_copy, "Snapmaker", "PLA", "", "F0A0B0FF").preset_name == "Snapmaker PLA Basic");
 }
 
 // Orca: only CF and GF are material types; every other sub type is a finish or a brand name, and a

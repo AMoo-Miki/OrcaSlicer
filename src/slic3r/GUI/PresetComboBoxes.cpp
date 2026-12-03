@@ -639,7 +639,7 @@ bool PresetComboBox::add_ams_filaments(std::string selected, bool alias_name)
                 icon_width = 32;
         }
 
-        // Deduplicate by (tray_name, filament_id) so a filament shared by both extruders is
+        // Deduplicate by (tray_name, preset) so a filament shared by both extruders is
         // listed once when the switch is ready. Uses Orca's tray naming/lookup, not BBS's.
         std::set<std::pair<std::string, std::string>> added_filaments;
 
@@ -655,15 +655,13 @@ bool PresetComboBox::add_ams_filaments(std::string selected, bool alias_name)
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(":  %1% 's filament_id is empty.") % name;
                 continue;
             }
-            if (fila_switch_ready) {
-                // skip the external spool and collapse duplicates shared across both extruders
-                if (name == "Ext")
-                    continue;
-                if (!added_filaments.insert(std::make_pair(name, filament_id)).second)
-                    continue;
-            }
-            auto iter = std::find_if(filaments.begin(), filaments.end(),
-                [&filament_id, this](auto &f) { return f.is_compatible && m_collection->get_preset_base(f) == &f && f.filament_id == filament_id; });
+            // skip the external spool when the switch is ready
+            if (fila_switch_ready && name == "Ext")
+                continue;
+            // The preset sync loads for this tray.
+            const Preset *tray_preset = m_preset_bundle->ams_tray_preset(tray);
+            auto iter = tray_preset == nullptr ? filaments.end()
+                                               : std::find_if(filaments.begin(), filaments.end(), [tray_preset](auto &f) { return &f == tray_preset; });
             if (iter == filaments.end()) {
                 auto filament_type = tray.opt_string("filament_type", 0u);
                 if (!filament_type.empty()) {
@@ -676,6 +674,9 @@ bool PresetComboBox::add_ams_filaments(std::string selected, bool alias_name)
                 BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
                 continue;
             }
+            // collapse duplicates shared across both extruders
+            if (fila_switch_ready && !added_filaments.insert(std::make_pair(name, iter->name)).second)
+                continue;
             const_cast<Preset&>(*iter).is_visible = true;
             auto color = tray.opt_string("filament_colour", 0u);
             auto multi_color = tray.opt<ConfigOptionStrings>("filament_multi_colour")->values;
@@ -2082,34 +2083,11 @@ void GUI::CalibrateFilamentComboBox::load_tray(DynamicPrintConfig &config)
         m_is_compatible = false;
         clr_picker->SetBitmap(*get_extruder_color_icon("#F0F0F0FF", m_tray_name, FromDIP(20), FromDIP(20)));
     } else {
-        auto &filaments = m_collection->get_presets();
-        auto  iter      = std::find_if(filaments.begin(), filaments.end(), [this](auto &f) {
-            if (!f.is_system) // Only match system preset
-                return false;
-            bool is_compatible = m_preset_bundle->calibrate_filaments.find(&f) != m_preset_bundle->calibrate_filaments.end();
-            return is_compatible && f.filament_id == m_filament_id;
-            });
-
-        // Prioritize matching system presets. If there are no system presets, match all presets.
-        if (iter == filaments.end()) {
-            iter = std::find_if(filaments.begin(), filaments.end(), [this](auto &f) {
-                if (f.is_system) // Only match system preset
-                    return false;
-                bool is_compatible = m_preset_bundle->calibrate_filaments.find(&f) != m_preset_bundle->calibrate_filaments.end();
-                return is_compatible && f.filament_id == m_filament_id;
-            });
-        }
-        //if (iter == filaments.end() && !m_filament_type.empty()) {
-        //    auto filament_type = "Generic " + m_filament_type;
-        //    iter               = std::find_if(filaments.begin(), filaments.end(),
-        //                        [this , &filament_type](auto &f) {
-        //            bool is_compatible = m_preset_bundle->calibrate_filaments.find(&f) != m_preset_bundle->calibrate_filaments.end();
-        //            return is_compatible && f.is_system && boost::algorithm::starts_with(f.name, filament_type); });
-        //}
-        if (iter != filaments.end()) {
-            m_selected_preset = &*iter;
+        const Preset *preset = m_preset_bundle->calibration_preset_for_tray(config);
+        if (preset) {
+            m_selected_preset = preset;
             m_is_compatible = true;
-            SetValue(get_preset_name(*iter));
+            SetValue(get_preset_name(*preset));
         }
         else {
             m_selected_preset = nullptr;

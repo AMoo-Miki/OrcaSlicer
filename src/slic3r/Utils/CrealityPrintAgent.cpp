@@ -5,6 +5,7 @@
 #include "NetworkAgentFactory.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "FilamentMatcher.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 
 #include <boost/log/trivial.hpp>
@@ -12,11 +13,7 @@
 #include <exception>
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
-#include <cctype>
-#include <cstddef>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 #include <utility>
@@ -29,144 +26,29 @@ namespace {
 
 constexpr const char* CrealityPrintAgent_VERSION = "0.1.0";
 
-std::string to_lower(std::string s)
-{
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-// Lower-case words of a preset name with the "@scope" suffix dropped:
-// "Generic PLA Matte @Creality K2-all" -> {"generic", "pla", "matte"}.
-std::vector<std::string> name_words(const std::string& name)
-{
-    std::vector<std::string> words;
-    std::string              word;
-    for (char c : name.substr(0, name.find('@'))) {
-        if (std::isalnum(static_cast<unsigned char>(c))) {
-            word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        } else if (!word.empty()) {
-            words.push_back(word);
-            word.clear();
-        }
-    }
-    if (!word.empty())
-        words.push_back(word);
-    return words;
-}
-
 } // namespace
 
-// Score visible compatible filament presets against the CFS spool metadata and
-// return the best-matching filament_id. Scoring:
-//   +20  preset name contains brand_name as a substring
-//        (e.g. "Hyper PLA" in "Hyper PLA @Creality K2 0.4 nozzle")
-//   +10  the preset belongs to the spool's vendor - by its owning VendorProfile OR by
-//        its name. The profile test is what finds the vendor's own generics, which are
-//        named "Generic <material> @<scope>" and do not repeat the vendor; the name test
-//        still finds a third party filament shipped inside that vendor's bundle, which
-//        carries the bundle owner's profile but names its real brand.
-//    -5  per word of the preset name the spool never mentioned ("generic" excepted -
-//        it marks the unbranded base product rather than a qualifier), so the least
-//        specific preset that still explains the spool wins. Without it a spool
-//        reporting only "PLA" scores "Generic PLA High Speed" and "Generic PLA Matte"
-//        exactly as high as "Generic PLA"; those are three products with three
-//        filament_ids, so whichever sorted first won and the printer got the wrong
-//        one. Applied after the score gate, so it only reorders genuine matches.
-//   Tiebreak: prefer the SYSTEM (shipped) preset over user copies, then by name so the
-//   winner never depends on how std::sort leaves equal elements. User copies of generic
-//   presets inherit a generic filament_id from their parent, so preferring the user copy
-//   can collapse a brand-specific match back to "Generic PLA" via the inherited id.
-// Requires the preset's declared filament_type to equal the spool's base type
-// (PLA/PETG/ABS/...) so we never auto-pick a PETG preset for a PLA spool.
-// Falls back to a visible system base of the same type when nothing scores.
-std::string CrealityPrintAgent::match_filament_preset(const PresetCollection& filaments,
-                                                      const std::string&      vendor,
-                                                      const std::string&      brand_name,
-                                                      const std::string&      base_type)
+// Only a match that names a preset counts: the matcher's last resort, the library generic id,
+// names none, and sync's fallbacks for it can end on a preset of another material.  An empty
+// result is treated as a spool the printer could not name.
+FilamentMatcher::FilamentMatchResult CrealityPrintAgent::match_filament_preset(const PresetCollection* filaments,
+                                                                               const std::string&      vendor,
+                                                                               const std::string&      brand_name,
+                                                                               const std::string&      base_type,
+                                                                               const std::string&      color)
 {
-    if (base_type.empty()) return {}; // a spool the printer could not name has no preset
+    if (base_type.empty())
+        return {};
 
-    const std::string vendor_lower = to_lower(vendor);
-    const std::string brand_lower  = to_lower(brand_name);
-    const std::string type_lower   = to_lower(base_type);
-
-    // Everything the spool told us about itself, as words. A word in a preset's name
-    // that is not in here is a qualifier the spool never claimed.
-    std::set<std::string> spool_words{"generic"};
-    for (const std::string& src : {brand_lower, vendor_lower, type_lower})
-        for (auto& w : name_words(src))
-            spool_words.insert(std::move(w));
-
-    struct Match {
-        const Preset* preset;
-        int           score;
-        bool          is_user;
-    };
-    std::vector<Match> matches;
-
-    int considered = 0;
-    for (const auto& p : filaments.get_presets()) {
-        if (!p.is_visible || !p.is_compatible) continue;
-        // Note: we deliberately do NOT filter on get_preset_base(p) == &p.
-        // K2 owners frequently keep tweaked copies of system presets
-        // (e.g. "Creality Hyper PLA @K2 (Harky)" with their per-spool PA),
-        // which are derived presets — filtering to bases-only would skip
-        // exactly the presets users care about most.
-        ++considered;
-
-        std::string preset_type;
-        if (const auto* ft = p.config.option<ConfigOptionStrings>("filament_type"))
-            if (!ft->values.empty()) preset_type = ft->values.front();
-        if (to_lower(preset_type) != type_lower) continue;
-
-        const std::string name_lower = to_lower(p.name);
-        int score = 0;
-        if (!brand_lower.empty() && name_lower.find(brand_lower) != std::string::npos)
-            score += 20;
-        // Profile OR name - neither alone covers both the vendor's own generics and the
-        // third party filaments shipped inside its bundle. See the header comment.
-        if (!vendor_lower.empty()
-            && ((p.vendor != nullptr && to_lower(p.vendor->name) == vendor_lower)
-                || name_lower.find(vendor_lower) != std::string::npos))
-            score += 10;
-
-        if (score == 0) continue;
-
-        for (const auto& w : name_words(p.name))
-            if (spool_words.count(w) == 0)
-                score -= 5;
-
-        matches.push_back({&p, score, !p.is_system && !p.is_default});
-    }
-
-    if (matches.empty()) {
-        // Only a visible base of exactly this type; never sync another material to the CFS.
-        const size_t      fallback_idx    = filaments.first_visible_idx_by_type(base_type);
-        const Preset*     fallback_preset = fallback_idx == size_t(-1) ? nullptr : &filaments.preset(fallback_idx);
-        const std::string fallback        = fallback_preset ? fallback_preset->filament_id : std::string();
-        const bool        fallback_ok     = fallback_preset && fallback_preset->config.opt_string("filament_type", 0u) == base_type;
-        BOOST_LOG_TRIVIAL(info)
-            << "CrealityPrintAgent: no preset scored for spool {" << vendor << " "
-            << brand_name << " (" << base_type << ")} after considering " << considered
-            << " presets; falling back to generic preset id \"" << fallback << "\""
-            << (fallback_ok ? "" : " (no visible base of this type; returning empty)");
-        return fallback_ok ? fallback : std::string();
-    }
-
-    std::sort(matches.begin(), matches.end(),
-              [](const Match& a, const Match& b) {
-                  if (a.score   != b.score)   return a.score > b.score;
-                  if (a.is_user != b.is_user) return !a.is_user; // prefer system over user
-                  return a.preset->name < b.preset->name;        // keep the winner deterministic
-              });
-
-    BOOST_LOG_TRIVIAL(info)
-        << "CrealityPrintAgent: matched spool {" << vendor << " " << brand_name
-        << " (" << base_type << ")} -> preset \"" << matches.front().preset->name
-        << "\" (score=" << matches.front().score
-        << ", " << matches.size() << " candidate(s) of " << considered << " considered)";
-
-    return matches.front().preset->filament_id;
+    FilamentMatchInput input;
+    input.vendor_name   = vendor;
+    input.filament_name = brand_name;
+    input.tray_type     = base_type;
+    input.color         = color;
+    auto match = FilamentMatcher::resolve(filaments, input);
+    if (match.preset_name.empty())
+        return {};
+    return match;
 }
 
 CrealityPrintAgent::CrealityPrintAgent(std::string log_dir)
@@ -270,7 +152,7 @@ bool CrealityPrintAgent::parse_cfs_response(const std::string&    response,
             s.vendor        = s_vendor;
             s.brand_name    = safe_json_string(mat, "name");
             s.filament_type = s_type;
-            s.color_hex     = s_color.empty() ? "#FFFFFF" : s_color;
+            s.color_hex     = s_color;
 
             // Creality reports colour as "#" + a digit + "RRGGBB". Drop the digit,
             // as Creality Print does, to get a standard "#RRGGBB".
@@ -371,13 +253,20 @@ bool CrealityPrintAgent::fetch_filament_info(std::string dev_id, FilamentSyncMod
 
             const CFSSlot& s = *it->second;
             tray.has_filament = true;
-            tray.tray_type    = normalize_filament_type(s.filament_type);
-            tray.tray_color   = s.color_hex;
+            // The matcher gets no colour rather than this white, which would rank as one.
+            tray.tray_color   = s.color_hex.empty() ? "#FFFFFF" : s.color_hex;
 
-            if (bundle) {
-                tray.tray_info_idx = match_filament_preset(
-                    bundle->filaments, s.vendor, s.brand_name, tray.tray_type);
-            }
+            // A type the profiles define keeps a composite ("PLA-CF") from collapsing onto PLA.
+            tray.tray_type = bundle ? FilamentMatcher::resolve_filament_type(
+                                          bundle->filaments, s.filament_type)
+                                    : std::string();
+            if (tray.tray_type.empty())
+                tray.tray_type = normalize_filament_type(s.filament_type);
+
+            const auto match = match_filament_preset(bundle ? &bundle->filaments : nullptr, s.vendor,
+                                                     s.brand_name, tray.tray_type, s.color_hex);
+            tray.tray_info_idx       = match.filament_id;
+            tray.matched_preset_name = match.preset_name;
 
             trays.push_back(std::move(tray));
         }

@@ -2,6 +2,7 @@
 #define __CREALITY_PRINT_AGENT_HPP__
 
 #include "IPrinterAgent.hpp"
+#include "FilamentMatcher.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 
 #include <string>
@@ -30,7 +31,7 @@ public:
     {
         int         box_id  = 0;   // CFS unit index (0 for first box, 1 for chained second box)
         int         slot_id = 0;   // Slot index within the box (0..3)
-        std::string color_hex;     // "#RRGGBB"
+        std::string color_hex;     // "#RRGGBB", or "" if the spool reports none
         std::string filament_type; // "PLA", "ABS", "PETG", ... or "" if the printer cannot name the spool
         std::string brand_name;    // "Hyper PLA", ... or ""
         std::string vendor;        // "Creality", "eSUN", or "" if unknown
@@ -51,16 +52,16 @@ public:
                                    int&                  box_count,
                                    std::string&          error);
 
-    // Strip PLA/PETG/... subtype suffixes ("PLA Silk", "PLA+", "ABS Pro") to base
-    // type so the preset_bundle->filaments.filament_id_by_type() lookup succeeds.
-    static std::string normalize_filament_type(const std::string& filament_type);
+    // Empty when no installed preset fits the spool.
+    static FilamentMatcher::FilamentMatchResult match_filament_preset(const PresetCollection* filaments,
+                                                                      const std::string&      vendor,
+                                                                      const std::string&      brand_name,
+                                                                      const std::string&      base_type,
+                                                                      const std::string&      color = {});
 
-    // Score visible compatible filament presets against the CFS spool metadata and
-    // return the best-matching filament_id. See implementation for scoring details.
-    static std::string match_filament_preset(const PresetCollection& filaments,
-                                             const std::string&      vendor,
-                                             const std::string&      brand_name,
-                                             const std::string&      base_type);
+    // Strip PLA/PETG/... subtype suffixes ("PLA Silk", "PLA+", "ABS Pro") to base
+    // type, when no loaded profile defines the reported one.
+    static std::string normalize_filament_type(const std::string& filament_type);
 };
 
 } // namespace Slic3r

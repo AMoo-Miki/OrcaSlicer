@@ -52,9 +52,11 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "slic3r/GUI/DeviceCore/DevStorage.h"
+#include "slic3r/Utils/FilamentMatcher.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
@@ -1205,4 +1207,140 @@ TEST_CASE("Moonraker reconnects a saved printer with its own model while another
     CHECK(announcement.at("dev_type") == (saved_identity ? saved_model.model_id : edited_model.model_id));
     CHECK(announcement.at("dev_name") == (saved_identity ? saved_model.name : edited_model.name));
     CHECK(agent.fetch_count == 0);
+}
+
+// ---------------------------------------------------------------------------
+// What a lane or a Happy Hare gate tells the filament matcher.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A filament collection built in memory the way PresetBundle builds its own.
+struct LaneFilaments
+{
+    PresetCollection coll{Preset::TYPE_FILAMENT, Preset::filament_options(),
+                          static_cast<const PrintRegionConfig&>(FullPrintConfig::defaults()), "Default Filament"};
+
+    void add(const std::string& name, const std::string& filament_id, const std::string& type, const std::string& vendor)
+    {
+        DynamicPrintConfig cfg;
+        cfg.set_key_value("filament_type", new ConfigOptionStrings{type});
+        cfg.set_key_value("filament_vendor", new ConfigOptionStrings{vendor});
+        Preset& p       = coll.load_preset("", name, cfg, /*select=*/false);
+        p.filament_id   = filament_id;
+        p.is_system     = true;
+        p.is_visible    = true;
+        p.is_compatible = true;
+    }
+
+    LaneFilaments()
+    {
+        add("Generic PLA", "G-PLA", "PLA", "Generic");
+        add("Acme PLA", "A-PLA", "PLA", "Acme");
+        add("Acme PLA Silk", "A-SILK", "PLA", "Acme");
+        add("Polymaker PolyLite PLA", "PM-POLYLITE", "PLA", "Polymaker");
+    }
+
+    std::string preset_for(const FilamentMatchInput& input) const { return FilamentMatcher::resolve(&coll, input).preset_name; }
+};
+
+} // namespace
+
+TEST_CASE("A lane's vendor, product name, material and colour all reach the matcher", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto lane = nlohmann::json::parse(
+        R"({"lane": "0", "material": "PLA", "color": "AE3C57", "vendor": "Acme", "name": "PLA Silk"})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    CHECK(input.preset_ref.empty());
+    CHECK(input.vendor_name == "Acme");
+    CHECK(input.filament_name == "PLA Silk");
+    CHECK(input.tray_type == "PLA");
+    CHECK(input.color == "AE3C57");
+
+    // The vendor and the name are what pick the product: without them the lane is plain PLA.
+    LaneFilaments f;
+    CHECK(f.preset_for(input) == "Acme PLA Silk");
+    FilamentMatchInput material_only = input;
+    material_only.vendor_name.clear();
+    material_only.filament_name.clear();
+    CHECK(f.preset_for(material_only) == "Generic PLA");
+}
+
+TEST_CASE("A lane's filament_id naming a preset loads that preset", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto lane = nlohmann::json::parse(R"({"lane": "1", "material": "PLA", "filament_id": "Acme PLA Silk"})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    REQUIRE(input.preset_ref == "Acme PLA Silk");
+    LaneFilaments f;
+    CHECK(f.preset_for(input) == "Acme PLA Silk");
+}
+
+TEST_CASE("A lane's numeric filament_id is not taken as a preset reference", "[MoonrakerPrinterAgent][Filament]")
+{
+    // Happy Hare writes Spoolman's numeric filament record id under the same key.
+    const auto lane = nlohmann::json::parse(R"({"lane": "2", "material": "PLA", "filament_id": 12})");
+
+    CHECK(MoonrakerPrinterAgent::lane_match_input(lane).preset_ref.empty());
+}
+
+TEST_CASE("A lane with only a material and a colour leaves the rest blank", "[MoonrakerPrinterAgent][Filament]")
+{
+    // The shape AFC itself writes.
+    const auto lane = nlohmann::json::parse(
+        R"({"lane": "3", "material": "PETG", "color": "#FF0000", "spool_id": 7, "scan_time": "", "td": "", "name": null})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    CHECK(input.preset_ref.empty());
+    CHECK(input.vendor_name.empty());
+    CHECK(input.filament_name.empty());
+    CHECK(input.tray_type == "PETG");
+    CHECK(input.color == "#FF0000");
+}
+
+TEST_CASE("A Happy Hare gate's product name reaches the matcher", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto mmu = nlohmann::json::parse(R"({
+        "num_gates": 2,
+        "gate_status": [1, 1],
+        "gate_material": ["PLA", "PLA"],
+        "gate_color": ["FF0000", "00FF00"],
+        "gate_temperature": [210, 215],
+        "gate_filament_name": ["", "PolyLite PLA"]
+    })");
+
+    const FilamentMatchInput named = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 1);
+    CHECK(named.filament_name == "PolyLite PLA");
+    CHECK(named.tray_type == "PLA");
+    CHECK(named.color == "00FF00");
+    CHECK(named.vendor_name.empty());
+
+    // The name is what reaches the brand's preset; the unnamed gate takes the Generic one.
+    LaneFilaments f;
+    CHECK(f.preset_for(named) == "Polymaker PolyLite PLA");
+    CHECK(f.preset_for(MoonrakerPrinterAgent::hh_gate_match_input(mmu, 0)) == "Generic PLA");
+}
+
+TEST_CASE("A Happy Hare gate without a product name still reads its material and colour", "[MoonrakerPrinterAgent][Filament]")
+{
+    // Older Happy Hare has no gate_filament_name, and a gate past the end of an array reads blank.
+    const auto mmu = nlohmann::json::parse(R"({
+        "num_gates": 2,
+        "gate_status": [1, 1],
+        "gate_material": ["ABS"],
+        "gate_color": ["112233", 5]
+    })");
+
+    const FilamentMatchInput first = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 0);
+    CHECK(first.filament_name.empty());
+    CHECK(first.tray_type == "ABS");
+    CHECK(first.color == "112233");
+
+    const FilamentMatchInput second = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 1);
+    CHECK(second.tray_type.empty());
+    CHECK(second.color.empty());
 }

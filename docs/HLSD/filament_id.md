@@ -59,24 +59,120 @@ its root and never matches directly — it picks the first one whose `filament_i
 tray's. On a miss it falls back by filament type: a system `Generic <type>` preset
 (matched by name, then by type similarity), else the slot's previous selection, else any compatible system generic or,
 failing that, any compatible system preset, else the slot is skipped — every fallback
-selection surfaces a user-visible notice.
+selection surfaces a user-visible notice. A pull-mode agent's matcher (see
+[Matching a reported spool](#matching-a-reported-spool)) settles on a preset of the spool's brand,
+or, for a spool reporting no brand, on Generic or the preset its name identifies, with no notice;
+otherwise an unbranded spool hands on the library generic id, or the unknown id, and these fallbacks
+apply. A branded spool none of its brand's presets fits hands on nothing, so its slot syncs as a
+spool the printer cannot name: the project keeps that filament and the mapping dialog shows the
+tray in its colour. The Creality CFS agent also hands on nothing for an unbranded spool with no
+preset of its type. A tray may also name the exact preset an agent
+matched (`matched_preset_name`); the pipeline loads that preset first and only looks the id up
+when it is absent, since an id cannot tell apart the presets that share it. The name compares
+exactly, else regardless of case when only one compatible preset answers so (for the calibration
+wizard, one of the presets it offers for the printer it calibrates), as a printer or a plugin may
+report it in its own spelling. A slot already holding
+a preset of the same product (the same shipped base, vendor and type) keeps it, as a slot holding a
+user preset with the tray's id does; the sync dialog previews the matched preset either way, the
+filament list offers it among the AMS filaments, and the calibration wizard offers it ahead of the
+id lookup.
 
 Today the Bambu AMS integration follows this pattern end to end — the device itself
 reports the id, `BBLPrinterAgent` translates it out of Bambu's catalog into ours, and the
 pipeline does all the matching. Klipper lanes follow it whenever the host integration supplies
 our id (see [Moonraker `lane_data`](#moonraker-lane_data)). The other device integrations, and
-Klipper lanes without an id, still synthesize a preset id client-side in their agents (by type,
-brand, or color lookups against the loaded presets) before the pipeline runs; they are intended
-to converge on the same pattern, with the device-reported tray material id flowing through the
-shared matcher.
+Klipper lanes without an id, resolve the slot client-side before the pipeline runs, all through
+one shared matcher (`FilamentMatcher::resolve`): it takes whatever the device reports — vendor,
+product name or sub type, material type, color, and any device-specific id parts — and walks a
+cascade from authored ids, through the vendor's presets, down to Generic presets and the OrcaFilamentLibrary generic for a spool reporting no vendor. They are intended to converge
+on the same pattern, with the device-reported tray material id flowing through the pipeline.
 
 | Ecosystem | Where the tray id comes from today |
 | --- | --- |
 | Bambu AMS | the device itself (RFID / user tray setting), in Bambu's own `GF*` catalog; `BBLPrinterAgent` rewrites it into our id before the matcher sees it (see [The Bambu catalog map](#the-bambu-catalog-map)) |
-| Qidi box | composed at runtime as `QD_<series>_<vendor>_<typeidx>` — vendor and type indices from the device's per-slot saved variables, the series digit inferred client-side from the printer model/name. No preset carries a `QD_*` value, so the slot currently resolves by filament type; mapping the composed id onto the filament's minted id belongs in the agent |
-| Creality CFS | runtime brand/type scoring returns the winning preset's id |
-| Klipper (AFC / Happy Hare) | the lane's `filament_id` in Moonraker's `lane_data` namespace, when the host integration writes one of ours (see [Moonraker `lane_data`](#moonraker-lane_data)); otherwise runtime lookup by filament type |
-| Snapmaker | runtime color/vendor/type match |
+| Qidi box | older firmware: composed at runtime as `QD_<series>_<vendor>_<typeidx>` — vendor and type indices from the device's per-slot saved variables, the series digit inferred client-side from the printer model/name. No shipped preset carries a `QD_*` value, so the shared matcher tries it as an authored id and otherwise matches the slot's vendor and filament names, type and color. Newer firmware stores QIDI's material code (`QFG03`) in the slot instead, which no preset carries and which leaves the vendor index stale, and reports the vendor, product and type it stands for in `multi_color_controller`; those names and that type are what the matcher gets |
+| Creality CFS | the shared matcher, from the spool's vendor, product name, type and color; no id when no installed preset fits, so sync treats the slot as a spool the printer cannot name. The Creality Hi box, read through Moonraker, reports only type and color, and takes the matcher's answer as it comes |
+| Klipper (AFC / Happy Hare) | the lane's `filament_id` in Moonraker's `lane_data` namespace, when the host integration writes one of ours or a preset's name (see [Moonraker `lane_data`](#moonraker-lane_data)); otherwise the shared matcher, from whatever vendor, product name, type and color the lane or Happy Hare gate reports |
+| Snapmaker | the shared matcher, from the tag's vendor, sub type, type and color |
+
+### Matching a reported spool
+
+`FilamentMatcher::resolve` takes whatever an agent knows about a spool:
+
+| Part | Fields |
+| --- | --- |
+| V, vendor | `vendor_name` and/or `vendor_type` |
+| F, filament | `filament_name` and/or `filament_idx` and/or `tray_type` (T) |
+| C, color | `color` |
+| P, prefix | an optional agent and model tag; the id rungs try `P_...` and `...` |
+| preset reference | `preset_ref`, an id or a preset's name the printer reported outright |
+
+`vendor_type` and `filament_idx` index a printer's own dictionary, so they take part only under
+P. The id rungs try every V x F combination. The cascade, most specific first (C^ is the nearest
+color; the "a" rungs add the prefix):
+
+| Level | Rung | Matches |
+| --- | --- | --- |
+| 0 | 0a | the preset reference as a `filament_id` a base preset carries, handed on in that preset's spelling; one only a derived preset carries, as that preset |
+| | 0b | the preset reference as a preset's name; in another case only when one preset answers to it |
+| 1 | 1a/1b | id `[P_]V_F_<hex>`, e.g. `QD_3_Acme_Inc_PLA_Plus_F0F0F0` |
+| | 1c/1d | vendor V, type T and name; with / without color |
+| 2 | 2a/2b | id `[P_]V_F`, e.g. `QD_3_Acme_Inc_PLA_Plus`, `QD_3_7_52` |
+| | 2c/2d | vendor V and type T; with / without color |
+| 3 | 3a/3b | id `[P_]F_<hex>`; with a name reported, F also takes T, since an id written for the type is authored too |
+| no vendor | G1/G2 | Generic, type T and name; with / without color |
+| | 3c/3d | type T and name, among the presets of a brand the name names; with / without color |
+| | G3/G4 | Generic and type T; with / without color |
+| 4 | 4a/4b | id `[P_]F` |
+| 5 | | for no vendor, or Generic: the OrcaFilamentLibrary `Generic <family> @System` for T, as an id with no preset name |
+
+A reported vendor other than Generic is the spool's identity; one whose first word is "Generic"
+is Generic, as a legacy tag may name the whole product there ("Generic PLA"). The id rungs without V reach only
+that vendor's presets, and a spool none of them fits is left unselected, an empty result, rather
+than given Generic or another brand's preset: a preset of another brand carries that brand's
+temperatures and flow, and Generic is no answer for a spool whose brand is known.
+
+With no vendor reported, the name is the spool's only identity, and it reaches a brand's presets
+only through a word that, across every loaded preset, only that brand's presets carry: "PolyLite"
+or "Polymaker" names Polymaker. A color, a word of any preset's `filament_type` ("GF", "Matte"),
+and a word several brands carry ("Pro") name no brand, so "Black PLA" or a Snapmaker tag's "GF"
+sub type falls to Generic. Several agents report a name with no vendor: Happy Hare gates never
+report one, and AFC lanes, QIDI slots and Snapmaker tags may not.
+
+The id rungs reach presets whose `filament_id` was written by hand; the config rungs reach
+presets set up in the GUI, where vendor, type and color are editable and the id is not. Identity
+outranks color: a reported name or an authored id is tried before any rung that knows only the
+color, which cannot tell two products of one vendor and type apart. T stays out of the
+vendor-level id rungs when a name is reported, so "Acme PLA Plus" never takes an id authored for
+"Acme PLA". A name that only repeats the vendor ("Snapmaker" for a tag with no sub type) names no
+product: the ids then take T, and 2a/2b run before 1c/1d.
+
+Names compare as uppercase alphanumeric words with "@printer" dropped, so word order does not
+matter; "+" reads as the word "Plus", so "PLA+" is "PLA Plus" and a PLA spool still meets a PLA+
+preset. A fibre loading ("CF10") counts as its fibre. "Name" means the preset's name and vendor
+carry every reported word; a user's copy answers to the name of the preset it was copied from,
+since its own name is free text. Vendors compare as whole words either way round; a preset whose
+vendor is unset or "Generic" belongs to the vendor whose bundle ships it, or ships the preset it was
+copied from, or that its name carries. The config rungs read T as `resolve_filament_type()` spells
+it when that keeps every word, and a type of several words ("PLA Silk", "Silk PLA", "PLA+",
+"PLA-Matte", but not a blend such as "PC-ABS" or a fibre) also tries the most specific installed
+type among fewer of its words when no preset of T fits, preferring a preset whose name carries the
+words it dropped.
+
+Within a config rung, candidates rank by:
+
+1. Fewest name words the printer never reported, so a PLA spool takes "Generic PLA" over "Generic
+   PLA High Speed". A word naming a color ("eSun Matte PLA Black") does not count, since the
+   preset's declared color is what judges it. A user's copy counts by the name of the preset it
+   was copied from, less that preset's brand, as its vendor may be one the user set.
+2. Color distance, on the color rungs. A color only tells apart presets that claim as much of the
+   spool, so a colored "PLA Matte" never takes a plain PLA spool from a colorless "PLA". A preset
+   declaring no color sits these rungs out, and the colorless rung after them takes it.
+3. A user's preset over a shipped one.
+4. A preset made for particular printers over one made for none.
+5. On rungs with a vendor, a preset whose own vendor is that one over one that answers to it only
+   through its bundle or name.
+6. Name.
 
 Tray-to-preset matching is printer-scoped, but **several consumers match globally by id alone,
 first hit wins**: tray display names, `filament_is_support`, vitrification warnings, and
@@ -122,15 +218,19 @@ entry and never the entry's own key (`lane1`, `lane2`, ...):
 | --- | --- | --- | --- |
 | `lane` | string holding a non-negative integer | yes — an entry without one is dropped | the tray's 0-based slot index |
 | `material` | string | no | the filament type; an empty one marks the lane as empty |
-| `filament_id` | string | no | the tray id handed to the shared matcher |
+| `filament_id` | string | no | one of our filament ids, or the name of a preset (either in any case) |
+| `vendor` | string | no | the spool's brand, for the shared matcher |
+| `name` | string | no | the spool's product name, for the shared matcher |
 | `color` | string | no | the tray color |
 | `bed_temp`, `nozzle_temp` | integer | no | temperature hints for the tray |
 
-A lane's `filament_id` reaches the shared matcher unchanged, as a Bambu tray's translated id
-does, so it resolves only when a compatible root preset carries it. Bambu's own `GF*` codes miss:
-only `BBLPrinterAgent` translates them. A lane whose id misses takes the matcher's type fallback
-and its notice; a lane without one is matched by `material` in the agent
-(`PresetCollection::filament_id_by_type`) before the matcher runs.
+Every lane goes through the shared matcher. A `filament_id` that a compatible base preset carries
+goes on as the tray id, in that preset's spelling, as a Bambu tray's translated id does, and AMS sync picks among the
+presets sharing it. Bambu's own `GF*` codes miss: only `BBLPrinterAgent` translates them. A
+`filament_id` that names a compatible preset loads that preset. Anything else, or no
+`filament_id` at all, is matched from the lane's vendor, name, material and color. Happy Hare
+gates have no `lane_data` entry; the agent reads `gate_material`, `gate_color` and, when present,
+`gate_filament_name` from Happy Hare's `mmu` object instead.
 
 Only a JSON string counts as an id. Happy Hare writes Spoolman's numeric filament record id under
 `filament_id`, and the agent treats it as absent.
@@ -298,8 +398,8 @@ to copy into a profile:
 - **Qidi's `QD_*` protocol ids.** The Qidi box composes `QD_<series>_<vendor>_<typeidx>` at
   runtime (slot vendor and type indices reported by the device, the series digit inferred
   client-side from the printer model/name). Qidi presets carry ordinary minted `OF*` ids
-  (generics share the OFL ids), so a composed id matches no preset and the slot falls back to
-  filament type; translating it to the filament's id belongs in `QidiPrinterAgent`. Treating
+  (generics share the OFL ids), so a composed id matches no preset and the shared matcher
+  finds the slot's preset from its vendor and filament names, type and color instead. Treating
   per-series protocol ids as preset ids would put one product under five ids
   (`QIDI PLA Rapido` would be `QD_0_1_1` through `QD_4_1_1`) — exactly the fragmentation the
   mint rule removes.

@@ -6084,6 +6084,279 @@ TEST_CASE("Syncing the AMS keeps a slot's user preset for the tray's filament", 
     }
 }
 
+// The presets here share one filament_id, so only the matched name can pick one.
+TEST_CASE("A tray naming its matched preset loads that preset, and the sync dialog shows it", "[Preset][Bundle][AMS]")
+{
+    // Shipped names can differ only in case.
+    PresetBundle bundle;
+    for (const char *name : {"eSun Matte PLA Black", "eSun PLA+ Black", "esun pla+ black"}) {
+        Preset &preset     = add_inmemory_preset(bundle.filaments, name, "");
+        preset.is_system   = true;
+        preset.filament_id = "GFL99";
+    }
+    bundle.set_num_filaments(1u, std::string("#111111"));
+
+    auto add_tray = [&](const std::string &matched_preset_name) {
+        DynamicPrintConfig config;
+        config.set_key_value("filament_id", new ConfigOptionStrings{"GFL99"});
+        config.set_key_value("filament_colour", new ConfigOptionStrings{"#000000"});
+        config.set_key_value("filament_colour_type", new ConfigOptionStrings{"1"});
+        config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
+        config.set_key_value("ams_id", new ConfigOptionStrings{"0"});
+        config.set_key_value("slot_id", new ConfigOptionStrings{"0"});
+        config.set_key_value("tray_name", new ConfigOptionStrings{"A1"});
+        config.set_key_value("filament_type", new ConfigOptionStrings{"PLA"});
+        if (!matched_preset_name.empty())
+            config.set_key_value("matched_preset_name", new ConfigOptionStrings{matched_preset_name});
+        bundle.filament_ams_list.emplace(0, std::move(config));
+    };
+    auto sync = [&]() {
+        AMSComboInfo combo;
+        bundle.get_ams_cobox_infos(combo);
+        REQUIRE(combo.ams_filament_presets.size() == 1);
+        std::vector<std::pair<DynamicPrintConfig *, std::string>> unknowns;
+        std::map<int, AMSMapInfo>                                 maps;
+        MergeFilamentInfo                                         merge_info;
+        REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 1);
+        CHECK(bundle.filament_presets[0] == combo.ams_filament_presets[0]);
+        return bundle.filament_presets[0];
+    };
+
+    SECTION("a named preset is loaded, though another preset carries its id first") {
+        add_tray("eSun PLA+ Black");
+        CHECK(sync() == "eSun PLA+ Black");
+    }
+    SECTION("without a name the id resolves to the first preset carrying it") {
+        add_tray("");
+        CHECK(sync() == "eSun Matte PLA Black");
+    }
+    SECTION("a name in another case loads the one preset answering to it") {
+        add_tray("ESUN MATTE PLA BLACK");
+        CHECK(sync() == "eSun Matte PLA Black");
+    }
+    SECTION("a name in another case that two presets answer to is resolved by the id") {
+        add_tray("ESUN PLA+ BLACK");
+        CHECK(sync() == "eSun Matte PLA Black");
+    }
+}
+
+// Shipped names can differ only in case ("... @Base", "... @base").
+TEST_CASE("A preset answers to its name in another case only when no other preset does", "[Preset][Bundle][AMS]")
+{
+    PresetBundle bundle;
+    for (const char *name : {"PolyLite PETG @Base", "PolyLite PETG @base", "Acme PLA", "Tough PETG", "TOUGH PETG"})
+        add_inmemory_preset(bundle.filaments, name);
+    // Flagged once every preset is in, since loading one can move the others
+    bundle.filaments.find_preset("Tough PETG", false)->is_compatible = false;
+    const auto compatible = [](const Preset &p) { return p.is_compatible; };
+    auto       find       = [&](const std::string &name) {
+        const Preset *p = bundle.filaments.find_preset_any_case(name, compatible);
+        return p != nullptr ? p->name : std::string("(none)");
+    };
+
+    CHECK(find("PolyLite PETG @base") == "PolyLite PETG @base");
+    CHECK(find("acme pla") == "Acme PLA");
+    CHECK(find("POLYLITE PETG @BASE") == "(none)");
+    // The exact name is not eligible, so the one eligible spelling answers.
+    CHECK(find("Tough PETG") == "TOUGH PETG");
+    CHECK(bundle.filaments.find_preset_any_case(bundle.filaments.default_preset().name, [](const Preset &) { return true; }) == nullptr);
+}
+
+// Calibration offers only calibrate_filaments, the presets compatible with the printer and nozzle being calibrated.
+TEST_CASE("Calibration takes a tray's matched preset, else a system then a user preset of its id", "[Preset][Bundle][AMS]")
+{
+    PresetBundle bundle;
+    for (const char *name : {"eSun Matte PLA Black", "eSun PLA+ Black"}) {
+        Preset &preset     = add_inmemory_preset(bundle.filaments, name, "");
+        preset.is_system   = true;
+        preset.filament_id = "GFL99";
+    }
+    add_inmemory_preset(bundle.filaments, "My PLA+", "eSun PLA+ Black").filament_id = "GFL99";
+    add_inmemory_preset(bundle.filaments, "My Silk", "").filament_id                 = "P1234";
+    // Pointers are taken once every preset is in, since loading one can move the others
+    auto preset = [&](const char *name) { return bundle.filaments.find_preset(name, false); };
+    for (const char *name : {"eSun Matte PLA Black", "eSun PLA+ Black", "My PLA+", "My Silk"})
+        bundle.calibrate_filaments.insert(preset(name));
+
+    auto tray = [](const std::string &filament_id, const std::string &matched_preset_name) {
+        DynamicPrintConfig config;
+        config.set_key_value("filament_id", new ConfigOptionStrings{filament_id});
+        if (!matched_preset_name.empty())
+            config.set_key_value("matched_preset_name", new ConfigOptionStrings{matched_preset_name});
+        return config;
+    };
+
+    SECTION("the matched preset, though another preset carries its id first") {
+        CHECK(bundle.calibration_preset_for_tray(tray("GFL99", "eSun PLA+ Black")) == preset("eSun PLA+ Black"));
+    }
+    SECTION("a matched user preset is taken over the system presets of its id") {
+        CHECK(bundle.calibration_preset_for_tray(tray("GFL99", "My PLA+")) == preset("My PLA+"));
+    }
+    SECTION("a matched preset the plater's printer cannot use is taken when calibration offers it") {
+        preset("eSun PLA+ Black")->is_compatible = false;
+        CHECK(bundle.calibration_preset_for_tray(tray("GFL99", "eSun PLA+ Black")) == preset("eSun PLA+ Black"));
+    }
+    SECTION("a matched preset calibration does not offer falls back to the id") {
+        bundle.calibrate_filaments.erase(preset("eSun PLA+ Black"));
+        CHECK(bundle.calibration_preset_for_tray(tray("GFL99", "eSun PLA+ Black")) == preset("eSun Matte PLA Black"));
+    }
+    SECTION("without a name the first system preset of the id") {
+        CHECK(bundle.calibration_preset_for_tray(tray("GFL99", "")) == preset("eSun Matte PLA Black"));
+    }
+    SECTION("a user preset of the id when no system preset is offered") {
+        CHECK(bundle.calibration_preset_for_tray(tray("P1234", "")) == preset("My Silk"));
+    }
+    SECTION("nothing for an id no offered preset carries") {
+        CHECK(bundle.calibration_preset_for_tray(tray("GFB99", "")) == nullptr);
+    }
+}
+
+// A named match judges the slot's user preset by what it was copied from; an id alone, as from a
+// Bambu tray, has only the shared id to go on.
+TEST_CASE("A slot keeps its user preset through a named match only when it is a copy of that product", "[Preset][Bundle][AMS]")
+{
+    PresetBundle bundle;
+    for (const char *name : {"eSun Matte PLA Black", "eSun PLA+ Black"}) {
+        Preset &preset     = add_inmemory_preset(bundle.filaments, name, "");
+        preset.is_system   = true;
+        preset.filament_id = "GFL99";
+    }
+    add_inmemory_preset(bundle.filaments, "My PLA+", "eSun PLA+ Black").filament_id = "GFL99";
+    bundle.set_num_filaments(1u, std::string("#111111"));
+    bundle.filament_presets = {"My PLA+"};
+
+    auto sync = [&](const std::string &matched_preset_name) {
+        DynamicPrintConfig config;
+        config.set_key_value("filament_id", new ConfigOptionStrings{"GFL99"});
+        config.set_key_value("filament_colour", new ConfigOptionStrings{"#000000"});
+        config.set_key_value("filament_colour_type", new ConfigOptionStrings{"1"});
+        config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
+        config.set_key_value("ams_id", new ConfigOptionStrings{"0"});
+        config.set_key_value("slot_id", new ConfigOptionStrings{"0"});
+        config.set_key_value("filament_type", new ConfigOptionStrings{"PLA"});
+        if (!matched_preset_name.empty())
+            config.set_key_value("matched_preset_name", new ConfigOptionStrings{matched_preset_name});
+        bundle.filament_ams_list.emplace(0, std::move(config));
+
+        std::vector<std::pair<DynamicPrintConfig *, std::string>> unknowns;
+        std::map<int, AMSMapInfo>                                 maps;
+        MergeFilamentInfo                                         merge_info;
+        REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 1);
+        return bundle.filament_presets[0];
+    };
+
+    SECTION("a named preset of another product replaces it") {
+        CHECK(sync("eSun Matte PLA Black") == "eSun Matte PLA Black");
+    }
+    SECTION("the named preset it was copied from leaves it in place") {
+        CHECK(sync("eSun PLA+ Black") == "My PLA+");
+    }
+    SECTION("an id alone leaves it in place") {
+        CHECK(sync("") == "My PLA+");
+    }
+}
+
+TEST_CASE("Copies of one Generic preset made for different brands are different products to sync", "[Preset][Bundle][AMS]")
+{
+    PresetBundle bundle;
+    Preset &generic     = add_inmemory_preset(bundle.filaments, "Generic PLA", "");
+    generic.is_system   = true;
+    generic.filament_id = "GFL99";
+    generic.config.set_key_value("filament_vendor", new ConfigOptionStrings{"Generic"});
+    for (const char *brand : {"Polymaker", "eSUN"}) {
+        Preset &copy     = add_inmemory_preset(bundle.filaments, std::string(brand) + " PLA", "Generic PLA");
+        copy.filament_id = "GFL99";
+        copy.config.set_key_value("filament_vendor", new ConfigOptionStrings{brand});
+    }
+    bundle.set_num_filaments(1u, std::string("#111111"));
+    const std::string held = GENERATE(std::string("eSUN PLA"), std::string("Generic PLA"));
+    CAPTURE(held);
+    bundle.filament_presets = {held};
+
+    DynamicPrintConfig config;
+    config.set_key_value("filament_id", new ConfigOptionStrings{"GFL99"});
+    config.set_key_value("filament_colour", new ConfigOptionStrings{"#000000"});
+    config.set_key_value("filament_colour_type", new ConfigOptionStrings{"1"});
+    config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
+    config.set_key_value("ams_id", new ConfigOptionStrings{"0"});
+    config.set_key_value("slot_id", new ConfigOptionStrings{"0"});
+    config.set_key_value("filament_type", new ConfigOptionStrings{"PLA"});
+    config.set_key_value("matched_preset_name", new ConfigOptionStrings{"Polymaker PLA"});
+    bundle.filament_ams_list.emplace(0, std::move(config));
+
+    std::vector<std::pair<DynamicPrintConfig *, std::string>> unknowns;
+    std::map<int, AMSMapInfo>                                 maps;
+    MergeFilamentInfo                                         merge_info;
+    REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 1);
+    CHECK(bundle.filament_presets[0] == "Polymaker PLA");
+}
+
+TEST_CASE("A slot synced by id keeps its copy though another slot named the same preset", "[Preset][Bundle][AMS]")
+{
+    // Named alone, Generic PLA would replace the Polymaker copy, which is another brand's product.
+    PresetBundle bundle;
+    Preset &generic     = add_inmemory_preset(bundle.filaments, "Generic PLA", "");
+    generic.is_system   = true;
+    generic.filament_id = "GFL99";
+    generic.config.set_key_value("filament_vendor", new ConfigOptionStrings{"Generic"});
+    Preset &copy     = add_inmemory_preset(bundle.filaments, "Polymaker PLA", "Generic PLA");
+    copy.filament_id = "GFL99";
+    copy.config.set_key_value("filament_vendor", new ConfigOptionStrings{"Polymaker"});
+    bundle.set_num_filaments(2u, std::string("#111111"));
+    bundle.filament_presets = {"Polymaker PLA", "Generic PLA"};
+
+    for (int slot : {0, 1}) {
+        DynamicPrintConfig config;
+        config.set_key_value("filament_id", new ConfigOptionStrings{"GFL99"});
+        config.set_key_value("filament_colour", new ConfigOptionStrings{"#000000"});
+        config.set_key_value("filament_colour_type", new ConfigOptionStrings{"1"});
+        config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
+        config.set_key_value("ams_id", new ConfigOptionStrings{"0"});
+        config.set_key_value("slot_id", new ConfigOptionStrings{std::to_string(slot)});
+        config.set_key_value("filament_type", new ConfigOptionStrings{"PLA"});
+        if (slot == 1)
+            config.set_key_value("matched_preset_name", new ConfigOptionStrings{"Generic PLA"});
+        bundle.filament_ams_list.emplace(slot, std::move(config));
+    }
+
+    std::vector<std::pair<DynamicPrintConfig *, std::string>> unknowns;
+    std::map<int, AMSMapInfo>                                 maps;
+    MergeFilamentInfo                                         merge_info;
+    REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 2);
+    CHECK(bundle.filament_presets == std::vector<std::string>{"Polymaker PLA", "Generic PLA"});
+}
+
+TEST_CASE("A slot holding a preset of the named product keeps it, shipped or copied", "[Preset][Bundle][AMS]")
+{
+    PresetBundle bundle;
+    Preset &shipped     = add_inmemory_preset(bundle.filaments, "eSun PLA+ Black", "");
+    shipped.is_system   = true;
+    shipped.filament_id = "GFL99";
+    add_inmemory_preset(bundle.filaments, "My PLA+", "eSun PLA+ Black").filament_id    = "GFL99";
+    add_inmemory_preset(bundle.filaments, "Daily PLA+", "eSun PLA+ Black").filament_id = "GFL99";
+    bundle.set_num_filaments(1u, std::string("#111111"));
+    const std::string held = GENERATE(std::string("eSun PLA+ Black"), std::string("Daily PLA+"));
+    CAPTURE(held);
+    bundle.filament_presets = {held};
+
+    DynamicPrintConfig config;
+    config.set_key_value("filament_id", new ConfigOptionStrings{"GFL99"});
+    config.set_key_value("filament_colour", new ConfigOptionStrings{"#000000"});
+    config.set_key_value("filament_colour_type", new ConfigOptionStrings{"1"});
+    config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
+    config.set_key_value("ams_id", new ConfigOptionStrings{"0"});
+    config.set_key_value("slot_id", new ConfigOptionStrings{"0"});
+    config.set_key_value("filament_type", new ConfigOptionStrings{"PLA"});
+    config.set_key_value("matched_preset_name", new ConfigOptionStrings{"My PLA+"});
+    bundle.filament_ams_list.emplace(0, std::move(config));
+
+    std::vector<std::pair<DynamicPrintConfig *, std::string>> unknowns;
+    std::map<int, AMSMapInfo>                                 maps;
+    MergeFilamentInfo                                         merge_info;
+    REQUIRE(bundle.sync_ams_list(unknowns, false, maps, true, merge_info) == 1);
+    CHECK(bundle.filament_presets[0] == held);
+}
+
 // A spool the printer cannot name is published as a tray that exists, shows its colour, and is
 // flagged a placeholder because it resolved to no preset. An overwrite sync must treat it like an
 // empty slot: keep the project filament there and leave every other slot's colour in place.

@@ -1,6 +1,7 @@
 #ifndef __QIDI_PRINTER_AGENT_HPP__
 #define __QIDI_PRINTER_AGENT_HPP__
 
+#include "FilamentMatcher.hpp"
 #include "IPrinterAgent.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 #include "bambu_networking.hpp"
@@ -29,12 +30,26 @@ public:
     static std::string build_tool_slot_script(const std::string& ams_mapping);
     // Builds the body of Moonraker's print start for an uploaded file, naming the plate to print when it is a 3MF
     static nlohmann::json print_start_request(const PrintParams& params, const std::string& filename);
-    // True when a preset name without its "@<printer>" suffix is the filament name a Box slot reports (e.g. "QIDI PETG Tough")
-    // and the preset's filament_type is the slot's raw type (e.g. "PETG-CF")
-    static bool preset_matches_slot(const std::string& preset_name,
-                                    const std::string& preset_type,
-                                    const std::string& slot_name,
-                                    const std::string& slot_type);
+
+    // The printer's officiall_filas_list.cfg
+    struct QidiFilamentDict
+    {
+        std::map<int, std::string> colors;    // [colordict]
+        std::map<int, std::string> filaments; // [filaN] -> "filament" value
+        std::map<int, std::string> vendors;   // [vendor_list]
+    };
+    static QidiFilamentDict parse_filament_dict(const std::string& content);
+
+    // What Box slot `slot` tells the filament matcher, read from the printer's save_variables and status
+    // objects.  Its tray_type and color are also the slot's type and color as reported to sync.
+    static FilamentMatchInput slot_match_input(const QidiFilamentDict& dict,
+                                               const std::string&      series_id,
+                                               const nlohmann::json&   variables,
+                                               const nlohmann::json&   status,
+                                               int                     slot,
+                                               const PresetCollection* filaments);
+    // The slot's type: one the profiles define, else the static ladder's.
+    static std::string slot_tray_type(const PresetCollection* filaments, const std::string& filament_name);
 
 protected:
     // Saves the Box slot picked for each filament in the print dialog, then starts the print through Moonraker
@@ -42,12 +57,6 @@ protected:
     std::string ams_unit_name(int ams_id) const override { return "Qidi Box " + std::to_string(ams_id + 1); }
 
 private:
-    struct QidiFilamentDict
-    {
-        std::map<int, std::string> colors;
-        std::map<int, std::string> filaments;
-    };
-
     // Qidi-specific methods
     bool fetch_slot_info(const std::string&        base_url,
                          const std::string&        api_key,
@@ -57,14 +66,13 @@ private:
                          int&                      box_count,
                          std::string&              error);
     bool fetch_filament_dict(const std::string& base_url, const std::string& api_key, QidiFilamentDict& dict, std::string& error) const;
-    std::string normalize_filament_type(const std::string& filament_type);
+    static std::string normalize_filament_type(const std::string& filament_type);
     std::string infer_series_id(const std::string& model_id, const std::string& dev_name);
     std::string normalize_model_key(std::string value);
 
     // Static helpers
     static void parse_ini_section(const std::string& content, const std::string& section_name, std::map<int, std::string>& result);
     static void parse_filament_sections(const std::string& content, std::map<int, std::string>& result);
-    static std::string map_filament_type_to_setting_id(const std::string& filament_type);
 };
 
 } // namespace Slic3r
