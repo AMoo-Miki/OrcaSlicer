@@ -53,9 +53,11 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "slic3r/GUI/DeviceCore/DevStorage.h"
+#include "slic3r/Utils/FilamentMatcher.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/Utils/CrealityPrintAgent.hpp"
@@ -1289,4 +1291,303 @@ TEST_CASE("CrealityPrint uploads G-code to /upload/<name> with the Bearer header
     CHECK(agent.upload_gcode(gcode, "part.gcode", printer.base_url(), "secret-key", nullptr, nullptr));
     CHECK(printer.last_path() == "/upload/part.gcode");
     CHECK(printer.last_auth() == "Bearer secret-key");
+}
+
+// ---------------------------------------------------------------------------
+// What a lane or a Happy Hare gate tells the filament matcher.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A filament collection built in memory the way PresetBundle builds its own.
+struct LaneFilaments
+{
+    PresetCollection coll{Preset::TYPE_FILAMENT, Preset::filament_options(),
+                          static_cast<const PrintRegionConfig&>(FullPrintConfig::defaults()), "Default Filament"};
+
+    void add(const std::string& name, const std::string& filament_id, const std::string& type, const std::string& vendor)
+    {
+        DynamicPrintConfig cfg;
+        cfg.set_key_value("filament_type", new ConfigOptionStrings{type});
+        cfg.set_key_value("filament_vendor", new ConfigOptionStrings{vendor});
+        Preset& p       = coll.load_preset("", name, cfg, /*select=*/false);
+        p.filament_id   = filament_id;
+        p.is_system     = true;
+        p.is_visible    = true;
+        p.is_compatible = true;
+    }
+
+    LaneFilaments()
+    {
+        add("Generic PLA", "G-PLA", "PLA", "Generic");
+        add("Acme PLA", "A-PLA", "PLA", "Acme");
+        add("Acme PLA Silk", "A-SILK", "PLA", "Acme");
+        add("Polymaker PolyLite PLA", "PM-POLYLITE", "PLA", "Polymaker");
+    }
+
+    std::string preset_for(const FilamentMatchInput& input) const { return FilamentMatcher::resolve(&coll, input).preset_name; }
+};
+
+} // namespace
+
+TEST_CASE("A lane's vendor, product name, material and colour all reach the matcher", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto lane = nlohmann::json::parse(
+        R"({"lane": "0", "material": "PLA", "color": "AE3C57", "vendor_name": "Acme", "name": "PLA Silk"})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    CHECK(input.preset_ref.empty());
+    CHECK(input.vendor_name == "Acme");
+    CHECK(input.filament_name == "PLA Silk");
+    CHECK(input.tray_type == "PLA");
+    CHECK(input.color == "AE3C57");
+
+    // The vendor and the name are what pick the product: without them the lane is plain PLA.
+    LaneFilaments f;
+    CHECK(f.preset_for(input) == "Acme PLA Silk");
+    FilamentMatchInput material_only = input;
+    material_only.vendor_name.clear();
+    material_only.filament_name.clear();
+    CHECK(f.preset_for(material_only) == "Generic PLA");
+}
+
+TEST_CASE("A lane's filament_id naming a preset loads that preset", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto lane = nlohmann::json::parse(R"({"lane": "1", "material": "PLA", "filament_id": "Acme PLA Silk"})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    REQUIRE(input.preset_ref == "Acme PLA Silk");
+    LaneFilaments f;
+    CHECK(f.preset_for(input) == "Acme PLA Silk");
+}
+
+TEST_CASE("A lane's numeric filament_id is not taken as a preset reference", "[MoonrakerPrinterAgent][Filament]")
+{
+    // Happy Hare writes Spoolman's numeric filament record id under the same key.
+    const auto lane = nlohmann::json::parse(R"({"lane": "2", "material": "PLA", "filament_id": 12})");
+
+    CHECK(MoonrakerPrinterAgent::lane_match_input(lane).preset_ref.empty());
+}
+
+TEST_CASE("A lane with only a material and a colour leaves the rest blank", "[MoonrakerPrinterAgent][Filament]")
+{
+    // The shape AFC itself writes.
+    const auto lane = nlohmann::json::parse(
+        R"({"lane": "3", "material": "PETG", "color": "#FF0000", "spool_id": 7, "scan_time": "", "td": "", "vendor_name": null, "name": null})");
+
+    const FilamentMatchInput input = MoonrakerPrinterAgent::lane_match_input(lane);
+
+    CHECK(input.preset_ref.empty());
+    CHECK(input.vendor_name.empty());
+    CHECK(input.filament_name.empty());
+    CHECK(input.tray_type == "PETG");
+    CHECK(input.color == "#FF0000");
+}
+
+TEST_CASE("A Happy Hare gate's vendor and product name reach the matcher", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto mmu = nlohmann::json::parse(R"({
+        "num_gates": 3,
+        "gate_status": [1, 1, 1],
+        "gate_material": ["PLA", "PLA", "PLA"],
+        "gate_color": ["FF0000", "00FF00", "0000FF"],
+        "gate_temperature": [210, 215, 215],
+        "gate_vendor": ["", "", "Acme"],
+        "gate_filament_name": ["", "PolyLite PLA", "PLA Silk"]
+    })");
+
+    const FilamentMatchInput named = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 1);
+    CHECK(named.filament_name == "PolyLite PLA");
+    CHECK(named.tray_type == "PLA");
+    CHECK(named.color == "00FF00");
+    CHECK(named.vendor_name.empty());
+
+    const FilamentMatchInput branded = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 2);
+    CHECK(branded.vendor_name == "Acme");
+    CHECK(branded.filament_name == "PLA Silk");
+
+    // With no vendor, the name is what reaches the brand's preset; the unnamed gate takes the Generic one.
+    LaneFilaments f;
+    CHECK(f.preset_for(named) == "Polymaker PolyLite PLA");
+    CHECK(f.preset_for(branded) == "Acme PLA Silk");
+    CHECK(f.preset_for(MoonrakerPrinterAgent::hh_gate_match_input(mmu, 0)) == "Generic PLA");
+}
+
+TEST_CASE("A Happy Hare gate without a product name still reads its material and colour", "[MoonrakerPrinterAgent][Filament]")
+{
+    // Older Happy Hare has no gate_vendor or gate_filament_name, and a gate past the end of an array reads blank.
+    const auto mmu = nlohmann::json::parse(R"({
+        "num_gates": 2,
+        "gate_status": [1, 1],
+        "gate_material": ["ABS"],
+        "gate_color": ["112233", 5]
+    })");
+
+    const FilamentMatchInput first = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 0);
+    CHECK(first.vendor_name.empty());
+    CHECK(first.filament_name.empty());
+    CHECK(first.tray_type == "ABS");
+    CHECK(first.color == "112233");
+
+    const FilamentMatchInput second = MoonrakerPrinterAgent::hh_gate_match_input(mmu, 1);
+    CHECK(second.tray_type.empty());
+    CHECK(second.color.empty());
+}
+
+namespace {
+
+// Reaches the tray builders and the payload the agent keeps to itself.
+class TrayAgent : public MoonrakerPrinterAgent
+{
+public:
+    using MoonrakerPrinterAgent::MoonrakerPrinterAgent;
+    using MoonrakerPrinterAgent::AmsTrayData;
+    using MoonrakerPrinterAgent::ams_payload;
+    using MoonrakerPrinterAgent::hh_bypass_tray;
+    using MoonrakerPrinterAgent::hh_gate_tray;
+};
+
+const char* const HH_FOUR_GATES = R"({
+    "num_gates": 4,
+    "gate_status": [1, 1, 0, 2],
+    "gate_material": ["PLA", "PLA", "", "PLA"],
+    "gate_color": ["FF0000", "00FF00", "", "0000FF"],
+    "gate_temperature": [210, 215, 0, 215]
+})";
+
+} // namespace
+
+TEST_CASE("Happy Hare reports no bypass tray unless it names a bypass tool", "[MoonrakerPrinterAgent][Filament]")
+{
+    // A missing field is off; the tool is never derived from num_gates.
+    const std::string mmu_json = GENERATE(as<std::string>{}, R"({"num_gates": 4})", R"({"num_gates": 4, "bypass_tool": -1})",
+                                          R"({"num_gates": 4, "bypass_tool": null})", R"({"num_gates": 4, "bypass_tool": "4"})");
+
+    CHECK_FALSE(TrayAgent::hh_bypass_tray(nlohmann::json::parse(mmu_json), nullptr).has_value());
+}
+
+TEST_CASE("Happy Hare's bypass is a placeholder tray at its bypass tool's slot", "[MoonrakerPrinterAgent][Filament]")
+{
+    const int bypass_tool = GENERATE(4, 6);
+    auto      mmu         = nlohmann::json::parse(HH_FOUR_GATES);
+    mmu["bypass_tool"]    = bypass_tool;
+
+    LaneFilaments f;
+    const auto    tray = TrayAgent::hh_bypass_tray(mmu, &f.coll);
+
+    REQUIRE(tray.has_value());
+    CHECK(tray->slot_index == bypass_tool);
+    CHECK(tray->has_filament);
+    CHECK(tray->tray_info_idx.empty());
+    CHECK(tray->matched_preset_name.empty());
+}
+
+TEST_CASE("A bypass material Happy Hare reports is matched like a gate's", "[MoonrakerPrinterAgent][Filament]")
+{
+    const auto mmu = nlohmann::json::parse(R"({
+        "num_gates": 4,
+        "bypass_tool": 4,
+        "bypass_material": "PLA",
+        "bypass_color": "AE3C57",
+        "bypass_vendor": "Acme",
+        "bypass_filament_name": "PLA Silk",
+        "bypass_temperature": 205,
+        "bypass_spool_id": 12
+    })");
+
+    LaneFilaments f;
+    const auto    tray = TrayAgent::hh_bypass_tray(mmu, &f.coll);
+
+    REQUIRE(tray.has_value());
+    CHECK(tray->slot_index == 4);
+    CHECK(tray->has_filament);
+    CHECK(tray->tray_type == "PLA");
+    CHECK(tray->tray_color == "AE3C57");
+    CHECK(tray->nozzle_temp == 205);
+    CHECK(tray->matched_preset_name == "Acme PLA Silk");
+    CHECK(tray->tray_info_idx == "A-SILK");
+}
+
+TEST_CASE("A bypass material with no preset to fit it stays a placeholder", "[MoonrakerPrinterAgent][Filament]")
+{
+    // A branded spool takes only its own vendor's presets, and this vendor has none.
+    const auto mmu = nlohmann::json::parse(R"({"num_gates": 4, "bypass_tool": 4, "bypass_material": "PLA", "bypass_vendor": "Nobody"})");
+
+    LaneFilaments f;
+    const auto    tray = TrayAgent::hh_bypass_tray(mmu, &f.coll);
+
+    REQUIRE(tray.has_value());
+    CHECK(tray->has_filament);
+    CHECK(tray->tray_type == "PLA");
+    CHECK(tray->tray_info_idx.empty());
+}
+
+TEST_CASE("A loaded Happy Hare gate whose material nobody named is a placeholder tray", "[MoonrakerPrinterAgent][Filament]")
+{
+    const int status = GENERATE(1, 2);
+    const auto mmu   = nlohmann::json::parse(R"({
+        "num_gates": 2,
+        "gate_status": [)" + std::to_string(status) + R"(, 1],
+        "gate_material": ["", "PLA"],
+        "gate_color": ["", "FF0000"]
+    })");
+
+    LaneFilaments f;
+    const auto    unnamed = TrayAgent::hh_gate_tray(mmu, 0, &f.coll);
+    REQUIRE(unnamed.has_value());
+    CHECK(unnamed->slot_index == 0);
+    CHECK(unnamed->has_filament);
+    CHECK(unnamed->tray_type.empty());
+    CHECK(unnamed->tray_info_idx.empty());
+    CHECK(unnamed->matched_preset_name.empty());
+
+    const auto named = TrayAgent::hh_gate_tray(mmu, 1, &f.coll);
+    REQUIRE(named.has_value());
+    CHECK(named->tray_info_idx == "G-PLA");
+}
+
+TEST_CASE("An empty or unknown Happy Hare gate has no tray", "[MoonrakerPrinterAgent][Filament]")
+{
+    const int status = GENERATE(0, -1);
+    auto      mmu    = nlohmann::json::parse(HH_FOUR_GATES);
+    mmu["gate_status"][0] = status;
+
+    LaneFilaments f;
+    CHECK_FALSE(TrayAgent::hh_gate_tray(mmu, 0, &f.coll).has_value());
+    // A gate past gate_status reads as unknown
+    CHECK_FALSE(TrayAgent::hh_gate_tray(mmu, 4, &f.coll).has_value());
+}
+
+TEST_CASE("The payload reports Happy Hare's bypass as a present placeholder at its slot", "[MoonrakerPrinterAgent][Filament]")
+{
+    auto mmu           = nlohmann::json::parse(HH_FOUR_GATES);
+    mmu["bypass_tool"] = 4;
+
+    LaneFilaments                       f;
+    std::vector<TrayAgent::AmsTrayData> trays;
+    for (int gate = 0; gate < 4; ++gate)
+        if (auto tray = TrayAgent::hh_gate_tray(mmu, gate, &f.coll))
+            trays.push_back(*tray);
+    auto bypass = TrayAgent::hh_bypass_tray(mmu, &f.coll);
+    REQUIRE(bypass.has_value());
+    trays.push_back(*bypass);
+
+    TrayAgent agent("");
+    // 5 slots (T0 to T4) need two units
+    const nlohmann::json ams = agent.ams_payload(2, 4, trays).at("ams");
+
+    // Slots 0, 1, 3 and 4 hold filament
+    CHECK(ams.at("tray_exist_bits") == "1B");
+    const auto& units = ams.at("ams");
+    REQUIRE(units.size() == 2);
+    REQUIRE(units[1].at("tray").size() == 1);
+    const auto& bypass_tray = units[1].at("tray")[0];
+    CHECK(bypass_tray.at("tray_info_idx") == "");
+    CHECK(bypass_tray.contains("tray_slot_placeholder"));
+
+    // A gate with a preset is no placeholder
+    CHECK_FALSE(units[0].at("tray")[0].contains("tray_slot_placeholder"));
+    CHECK(units[0].at("tray")[0].at("tray_info_idx") == "G-PLA");
 }

@@ -6195,6 +6195,7 @@ std::map<int, DynamicPrintConfig> Sidebar::build_filament_ams_list(MachineObject
         tray_config.set_key_value("ams_id", new ConfigOptionStrings{ams_id});
         tray_config.set_key_value("slot_id", new ConfigOptionStrings{slot_id});
         tray_config.set_key_value("filament_type", new ConfigOptionStrings{tray.m_fila_type});
+        tray_config.set_key_value("matched_preset_name", new ConfigOptionStrings{tray.matched_preset_name});
         tray_config.set_key_value("tray_name", new ConfigOptionStrings{ name });
         tray_config.set_key_value("filament_colour", new ConfigOptionStrings{into_u8(wxColour("#" + tray.color).GetAsString(wxC2S_HTML_SYNTAX))});
         tray_config.set_key_value("filament_multi_colour", new ConfigOptionStrings{});
@@ -6395,14 +6396,16 @@ void Sidebar::load_ams_list(MachineObject* obj)
     // subscription refresh when the physical filament in a slot is unchanged.
     // Otherwise the refreshed configs differ only by the missing
     // filament_changed key, causing combo boxes to rebuild and lose their
-    // transient post-sync badges.
+    // transient post-sync badges. Presets can share a filament_id, so a slot
+    // whose matched preset changed counts as changed too.
     auto &previous_filament_ams_list = wxGetApp().preset_bundle->filament_ams_list;
     for (auto &entry : filament_ams_list) {
         auto previous = previous_filament_ams_list.find(entry.first);
         const auto *previous_changed = previous == previous_filament_ams_list.end() ? nullptr :
                                        dynamic_cast<const ConfigOptionBool *>(previous->second.option("filament_changed"));
         if (!same_device || previous_changed == nullptr ||
-            previous->second.opt_string("filament_id", 0u) != entry.second.opt_string("filament_id", 0u)) {
+            previous->second.opt_string("filament_id", 0u) != entry.second.opt_string("filament_id", 0u) ||
+            previous->second.opt_string("matched_preset_name", 0u) != entry.second.opt_string("matched_preset_name", 0u)) {
             continue;
         }
         entry.second.set_key_value("filament_changed",

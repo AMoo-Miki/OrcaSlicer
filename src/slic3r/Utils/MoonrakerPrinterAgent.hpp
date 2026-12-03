@@ -1,6 +1,7 @@
 #ifndef __MOONRAKER_PRINTER_AGENT_HPP__
 #define __MOONRAKER_PRINTER_AGENT_HPP__
 
+#include "FilamentMatcher.hpp"
 #include "IPrinterAgent.hpp"
 #include "bambu_networking.hpp"
 
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -83,6 +85,9 @@ public:
     static std::string safe_array_string(const nlohmann::json& arr, int idx);
     static int safe_array_int(const nlohmann::json& arr, int idx);
 
+    static FilamentMatchInput lane_match_input(const nlohmann::json& lane);
+    static FilamentMatchInput hh_gate_match_input(const nlohmann::json& mmu, int gate);
+
 protected:
     struct MoonrakerDeviceInfo
     {
@@ -121,11 +126,22 @@ protected:
                                               // Used when it holds two or more; otherwise tray_color is the only one.
         bool        colors_gradient = false;  // With tray_colors: blend them as a gradient instead of drawing segments
         std::string tray_info_idx;       // Filament ID (optional)
+        std::string matched_preset_name; // Optional; tray_info_idx is shared, so cannot name a preset
         int         bed_temp = 0;        // Optional
         int         nozzle_temp = 0;     // Optional
     };
 
-    // Build ams JSON and call parser
+    static void resolve_hh_tray(AmsTrayData& tray, const FilamentMatchInput& input, const PresetCollection* filaments);
+    // The tray of a Happy Hare gate, or nullopt for a gate that is empty or of unknown status. A loaded gate
+    // whose material nobody named is a placeholder: present, with no preset.
+    static std::optional<AmsTrayData> hh_gate_tray(const nlohmann::json& mmu, int gate, const PresetCollection* filaments);
+    // The tray of Happy Hare's bypass, at the slot of mmu's bypass_tool, or nullopt when the bypass is off.
+    // Happy Hare names no filament for it unless bypass_material is present; without one it is a placeholder.
+    static std::optional<AmsTrayData> hh_bypass_tray(const nlohmann::json& mmu, const PresetCollection* filaments);
+
+    // The trays in the BBL print-report format DevFilaSystemParser::ParseV1_0 reads
+    nlohmann::json ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays) const;
+    // Parses ams_payload() into this printer's MachineObject
     void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays);
     // Name shown for a filament unit, or empty for the AMS Lite name
     virtual std::string ams_unit_name(int /*ams_id*/) const { return {}; }
@@ -154,7 +170,7 @@ protected:
     mutable std::recursive_mutex       state_mutex;
 
     // Helpers
-    bool        is_numeric(const std::string& value);
+    static bool is_numeric(const std::string& value);
     std::string normalize_base_url(bool use_ssl, const std::string& host, const std::string& port);
     std::string sanitize_filename(const std::string& filename);
     std::string join_url(const std::string& base_url, const std::string& path) const;
@@ -165,9 +181,6 @@ protected:
 
     // Trim whitespace and convert to uppercase
     static std::string trim_and_upper(const std::string& input);
-
-    // Map filament type to OrcaFilamentLibrary preset ID for AMS sync compatibility
-    static std::string map_filament_type_to_generic_id(const std::string& filament_type);
 
 private:
     int handle_request(const std::string& dev_id, const std::string& json_str);
@@ -222,7 +235,12 @@ private:
                                    uint64_t generation);
 
     // System-specific filament fetch methods
-    bool fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index);
+    // Reads Happy Hare's mmu object; false when the printer has none
+    bool fetch_hh_mmu(nlohmann::json& mmu);
+    // `mmu` receives the mmu object whenever one was read, for the bypass
+    bool fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index, nlohmann::json& mmu);
+    // Adds Happy Hare's bypass tray to the trays of any source but Creality's
+    void add_hh_bypass_tray(const nlohmann::json& mmu, std::vector<AmsTrayData>& trays, int& max_lane_index) const;
     bool fetch_moonraker_filament_data(std::vector<AmsTrayData>& trays, int& max_lane_index);
     bool fetch_creality_cfs_data(std::vector<AmsTrayData>& trays, int& max_lane_index);
 

@@ -74,6 +74,19 @@ TEST_CASE("Empty lane data lets Happy Hare supply loaded gates and keeps the wid
     CHECK(sources.cfs.calls == 0);
 }
 
+TEST_CASE("Happy Hare's loaded gate with no material still counts as filament over empty lane data", "[MoonrakerFilamentSources][Regression]")
+{
+    Sources sources;
+    sources.lanes = {true, {{false, 0, ""}, {false, 3, ""}}, 3};
+    sources.hh    = {true, {{true, 1, ""}}, 1};
+    sources.cfs   = {true, {{true, 1, "ABS"}}, 1};
+    REQUIRE(sources.read() == MoonrakerFilamentSource::HappyHare);
+    REQUIRE(sources.trays.size() == 1);
+    CHECK(sources.trays.front().has_filament);
+    CHECK(sources.max_index == 3);
+    CHECK(sources.cfs.calls == 0);
+}
+
 TEST_CASE("An empty lane topology survives an unavailable Happy Hare and CFS", "[MoonrakerFilamentSources][Regression]")
 {
     Sources sources;

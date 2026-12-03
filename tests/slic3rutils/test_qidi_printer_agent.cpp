@@ -2,14 +2,265 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "libslic3r/Config.hpp"
+#include "libslic3r/Preset.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include "slic3r/Utils/FilamentMatcher.hpp"
 #include "slic3r/Utils/QidiPrinterAgent.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
 
 using namespace Slic3r;
+
+namespace {
+
+// Abridged from the officiall_filas_list.cfg QIDI ships in its printer configs.
+const char* const qidi_dict_sample = R"([fila1]
+filament = PLA
+min_temp = 190
+max_temp = 240
+type = PLA
+
+[fila2]
+filament = PLA Matte
+min_temp = 190
+max_temp = 240
+type = PLA
+
+[fila9]
+filament =
+type =
+
+[colordict]
+1 = #FAFAFA
+2 = #060606
+
+[vendor_list]
+0 = Generic
+1 = QIDI
+)";
+
+struct QidiPreset
+{
+    std::string name;
+    std::string type;
+    std::string vendor     = "QIDI";
+    bool        compatible = true;
+};
+
+struct QidiFilaments
+{
+    PresetCollection coll{Preset::TYPE_FILAMENT, Preset::filament_options(),
+                          static_cast<const PrintRegionConfig&>(FullPrintConfig::defaults())};
+
+    // Loaded first and flagged after, since a load can move the presets already in the collection.
+    explicit QidiFilaments(const std::vector<QidiPreset>& presets)
+    {
+        for (const QidiPreset& spec : presets) {
+            DynamicPrintConfig cfg;
+            cfg.set_key_value("filament_type", new ConfigOptionStrings{spec.type});
+            cfg.set_key_value("filament_vendor", new ConfigOptionStrings{spec.vendor});
+            coll.load_preset("", spec.name, cfg, /*select=*/false);
+        }
+        for (const QidiPreset& spec : presets) {
+            Preset* p        = coll.find_preset(spec.name, false);
+            p->filament_id   = "OF-" + spec.name;
+            p->is_system     = true;
+            p->is_visible    = true;
+            p->is_compatible = spec.compatible;
+        }
+    }
+
+    std::string preset_for(const FilamentMatchInput& input) const { return FilamentMatcher::resolve(&coll, input).preset_name; }
+};
+
+// Slot 0's save_variables as older firmware writes them: indexes into officiall_filas_list.cfg.
+nlohmann::json numeric_slot(int vendor, int filament, int color)
+{
+    return {{"vendor_slot0", vendor}, {"filament_slot0", filament}, {"color_slot0", color}};
+}
+
+// Slot 0 as newer firmware writes it: the vendor index, QIDI's material code and a hex color list in
+// save_variables, and what the code stands for in multi_color_controller.
+nlohmann::json coded_slot_variables(const std::string& color, int vendor = 1)
+{
+    return {{"vendor_slot0", vendor}, {"filament_slot0", "QFG03"}, {"color_slot0", nlohmann::json::array({color})}};
+}
+
+nlohmann::json coded_slot_status(const std::string& vendor, const std::string& product, const std::string& type)
+{
+    return {{"multi_color_controller",
+             {{"box",
+               {{"box0_filament_info_0_vendor_str", vendor},
+                {"box0_filament_info_0_filament_str", product},
+                {"box0_filament_info_0_filament_type", type}}}}}};
+}
+
+} // namespace
+
+TEST_CASE("The filament dictionary is read by section", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    CHECK(dict.vendors == std::map<int, std::string>{{0, "Generic"}, {1, "QIDI"}});
+    CHECK(dict.filaments.at(1) == "PLA");
+    CHECK(dict.filaments.at(2) == "PLA Matte");
+    CHECK(dict.colors.at(2) == "#060606");
+}
+
+TEST_CASE("A numeric slot tells the matcher its dictionary names, with its indexes under the series prefix", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    const auto in = QidiPrinterAgent::slot_match_input(dict, "1", numeric_slot(1, 2, 2), {}, 0, nullptr);
+    CHECK(in.prefix == "QD_1");
+    CHECK(in.vendor_name == "QIDI");
+    CHECK(in.vendor_type == 1);
+    CHECK(in.filament_idx == 2);
+    CHECK(in.filament_name == "PLA Matte");
+    CHECK(in.tray_type == "PLA");
+    CHECK(in.color == "#060606");
+}
+
+TEST_CASE("A slot of a printer with no numeric series has no prefix", "[QidiPrinterAgent]")
+{
+    const auto dict   = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+    const std::string series = GENERATE(std::string(), std::string("x-max"));
+    CAPTURE(series);
+
+    CHECK(QidiPrinterAgent::slot_match_input(dict, series, numeric_slot(1, 2, 2), {}, 0, nullptr).prefix.empty());
+}
+
+TEST_CASE("A numeric slot's indexes the dictionary does not list give no names", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+    const auto in   = QidiPrinterAgent::slot_match_input(dict, "1", numeric_slot(5, 30, 7), {}, 0, nullptr);
+
+    CHECK(in.vendor_name.empty());
+    CHECK(in.vendor_type == 5);
+    CHECK(in.filament_name.empty());
+    CHECK(in.filament_idx == 30);
+    CHECK(in.tray_type == "PLA");
+    CHECK(in.color.empty());
+}
+
+TEST_CASE("A coded slot tells the matcher the vendor, product and type its Box reports", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    const auto in = QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("060606"),
+                                                       coded_slot_status("QIDI", "PETG Tough", "PETG"), 0, nullptr);
+    CHECK(in.vendor_name == "QIDI");
+    CHECK(in.filament_name == "PETG Tough");
+    CHECK(in.tray_type == "PETG");
+    CHECK(in.color == "060606");
+    // The material code indexes nothing in the dictionary, so no id is composed from the indexes
+    CHECK(in.vendor_type == -1);
+    CHECK(in.filament_idx == -1);
+    CHECK(in.prefix == "QD_1");
+}
+
+TEST_CASE("A coded slot whose Box reports nothing goes on as PLA with no names", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+    const auto in   = QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("060606"), {}, 0, nullptr);
+
+    CHECK(in.vendor_name.empty());
+    CHECK(in.filament_name.empty());
+    CHECK(in.tray_type == "PLA");
+}
+
+TEST_CASE("A slot's type is one the profiles define, else the static ladder's", "[QidiPrinterAgent]")
+{
+    CHECK(QidiPrinterAgent::slot_tray_type(nullptr, "PLA-CF") == "PLA");
+
+    QidiFilaments with_cf({{"QIDI PLA-CF", "PLA-CF"}, {"QIDI PLA", "PLA"}});
+    CHECK(QidiPrinterAgent::slot_tray_type(&with_cf.coll, "PLA-CF") == "PLA-CF");
+    CHECK(QidiPrinterAgent::slot_tray_type(&with_cf.coll, "PLA Matte") == "PLA");
+
+    QidiFilaments no_cf({{"QIDI PLA", "PLA"}});
+    CHECK(QidiPrinterAgent::slot_tray_type(&no_cf.coll, "PLA-CF") == "PLA");
+}
+
+TEST_CASE("A numeric slot named by the dictionary takes the vendor's preset of that name", "[QidiPrinterAgent]")
+{
+    QidiFilaments f({{"QIDI PLA Rapido", "PLA"}, {"QIDI PLA Matte", "PLA"}});
+    const auto    dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    CHECK(f.preset_for(QidiPrinterAgent::slot_match_input(dict, "1", numeric_slot(1, 2, 2), {}, 0, &f.coll)) == "QIDI PLA Matte");
+}
+
+// A Max 4 on current firmware with three Box slots loaded, as reported in the field: each takes its own
+// preset, where matching the material code by type alone synced both PETG spools as Generic PETG.
+TEST_CASE("A coded slot takes the vendor's preset for the product its Box reports", "[QidiPrinterAgent]")
+{
+    QidiFilaments f({{"QIDI PETG Basic @Qidi X-Max 4 0.4 nozzle", "PETG"},
+                     {"QIDI PETG Tough @Qidi X-Max 4 0.4 nozzle", "PETG"},
+                     {"QIDI PETG-CF @Qidi X-Max 4 0.4 nozzle", "PETG-CF"},
+                     {"Generic PETG @Qidi X-Max 4 0.4 nozzle", "PETG", "Generic"},
+                     {"Generic PLA @Qidi X-Max 4 0.4 nozzle", "PLA", "Generic"}});
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    struct Slot
+    {
+        int         vendor_idx;
+        std::string vendor, product, type, preset;
+    };
+    const Slot slot = GENERATE(Slot{1, "QIDI", "PETG Tough", "PETG", "QIDI PETG Tough @Qidi X-Max 4 0.4 nozzle"},
+                               Slot{1, "QIDI", "PETG-CF", "PETG-CF", "QIDI PETG-CF @Qidi X-Max 4 0.4 nozzle"},
+                               Slot{0, "Generic", "PLA", "PLA", "Generic PLA @Qidi X-Max 4 0.4 nozzle"});
+    CAPTURE(slot.product);
+
+    const auto in = QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("FFFFFF", slot.vendor_idx),
+                                                       coded_slot_status(slot.vendor, slot.product, slot.type), 0, &f.coll);
+    CHECK(f.preset_for(in) == slot.preset);
+}
+
+// QIDI names some per-nozzle presets without an "@" suffix; only the one for the installed nozzle is compatible.
+TEST_CASE("A coded slot reaches the product's preset for the installed nozzle", "[QidiPrinterAgent]")
+{
+    QidiFilaments f({{"QIDI PETG Basic", "PETG"},
+                     {"QIDI PETG Tough", "PETG", "QIDI", /*compatible=*/false},
+                     {"QIDI PETG Tough 0.2 nozzle", "PETG"}});
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    const auto in = QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("FFFFFF"),
+                                                       coded_slot_status("QIDI", "PETG Tough", "PETG"), 0, &f.coll);
+    CHECK(f.preset_for(in) == "QIDI PETG Tough 0.2 nozzle");
+}
+
+TEST_CASE("A coded slot's product name never takes a preset of another material", "[QidiPrinterAgent]")
+{
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+    const auto status = coded_slot_status("QIDI", "PETG Tough", "PLA");
+
+    // Nor Generic's, for a QIDI spool.
+    QidiFilaments without({{"QIDI PETG Tough", "PETG"}, {"Generic PLA", "PLA", "Generic"}});
+    const auto    in = QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("FFFFFF"), status, 0, &without.coll);
+    const auto    r  = FilamentMatcher::resolve(&without.coll, in);
+    CHECK(r.filament_id.empty());
+    CHECK(r.preset_name.empty());
+
+    QidiFilaments with({{"QIDI PETG Tough", "PETG"}, {"QIDI PLA Basic", "PLA"}, {"Generic PLA", "PLA", "Generic"}});
+    CHECK(with.preset_for(QidiPrinterAgent::slot_match_input(dict, "1", coded_slot_variables("FFFFFF"), status, 0, &with.coll))
+          == "QIDI PLA Basic");
+}
+
+// The firmware takes any vendor index, not only those its dictionary lists.
+TEST_CASE("A numeric slot's id is composed from the vendor index as reported", "[QidiPrinterAgent]")
+{
+    QidiFilaments f({{"Acme PLA", "PLA", "Acme"}, {"Generic PLA", "PLA", "Generic"}});
+    f.coll.find_preset("Acme PLA", false)->filament_id = "QD_1_5_30";
+    const auto dict = QidiPrinterAgent::parse_filament_dict(qidi_dict_sample);
+
+    CHECK(f.preset_for(QidiPrinterAgent::slot_match_input(dict, "1", numeric_slot(5, 30, 1), {}, 0, &f.coll)) == "Acme PLA");
+}
 
 TEST_CASE("A filament mapped to a Box slot saves that slot in its tool variable", "[QidiPrinterAgent]")
 {
@@ -58,27 +309,4 @@ TEST_CASE("The print start of a 3MF names the plate to print", "[QidiPrinterAgen
     CHECK(QidiPrinterAgent::print_start_request(params, "Cube.gcode.3mf") ==
           nlohmann::json{{"filename", "Cube.gcode.3mf"}, {"plateindex", "2"}});
     CHECK(QidiPrinterAgent::print_start_request(params, "Cube.gcode") == nlohmann::json{{"filename", "Cube.gcode"}});
-}
-
-TEST_CASE("A Box slot's filament name matches its per-printer preset", "[QidiPrinterAgent]")
-{
-    // The Box reports vendor and product ("QIDI" + "PETG Tough"); presets add an "@<printer> <nozzle>" suffix.
-    CHECK(QidiPrinterAgent::preset_matches_slot("QIDI PETG Tough @Qidi X-Max 4 0.4 nozzle", "PETG", "QIDI PETG Tough", "PETG"));
-    // The type is compared before normalize_filament_type, which turns "PETG-CF" into "PETG".
-    CHECK(QidiPrinterAgent::preset_matches_slot("QIDI PETG-CF", "PETG-CF", "qidi petg-cf", "petg-cf"));
-}
-
-TEST_CASE("A Box slot's filament name does not match a different product or an empty name", "[QidiPrinterAgent]")
-{
-    // A shared prefix is not a match, so "QIDI PETG" must not pick "QIDI PETG Tough".
-    CHECK_FALSE(QidiPrinterAgent::preset_matches_slot("QIDI PETG Tough @Qidi X-Max 4 0.4 nozzle", "PETG", "QIDI PETG", "PETG"));
-    CHECK_FALSE(QidiPrinterAgent::preset_matches_slot("Generic PETG @Qidi X-Max 4 0.4 nozzle", "PETG", "QIDI PETG Tough", "PETG"));
-    CHECK_FALSE(QidiPrinterAgent::preset_matches_slot("QIDI PETG Tough", "PETG", "", "PETG"));
-}
-
-TEST_CASE("A Box slot's filament name does not match a preset for a different material", "[QidiPrinterAgent]")
-{
-    // The slot's name and type disagree, so the preset with that name is for another material.
-    CHECK_FALSE(QidiPrinterAgent::preset_matches_slot("QIDI PETG Tough @Qidi X-Max 4 0.4 nozzle", "PETG", "QIDI PETG Tough", "PLA"));
-    CHECK_FALSE(QidiPrinterAgent::preset_matches_slot("QIDI PETG Tough", "PETG", "QIDI PETG Tough", ""));
 }

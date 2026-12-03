@@ -2,6 +2,7 @@
 #include "MoonrakerFilamentSources.hpp"
 #include "AsioUtils.hpp"
 #include "CrealityCfs.hpp"
+#include "FilamentMatcher.hpp"
 #include "Http.hpp"
 #include "IPrinterAgent.hpp"
 #include "NetworkAgentFactory.hpp"
@@ -74,6 +75,7 @@
 #include <string_view>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <regex>
 #include <set>
@@ -628,20 +630,8 @@ int MoonrakerPrinterAgent::set_queue_on_main_fn(QueueOnMainFn fn)
     return BAMBU_NETWORK_SUCCESS;
 }
 
-void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays)
+nlohmann::json MoonrakerPrinterAgent::ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays) const
 {
-
-    // Look up MachineObject via DeviceManager
-    auto* dev_manager = GUI::wxGetApp().getDeviceManager();
-    if (!dev_manager) {
-        return;
-    }
-    MachineObject* obj = dev_manager->get_my_machine(device_info.dev_id);
-    if (!obj) {
-        return;
-    }
-
-    // Build BBL-format JSON for DevFilaSystemParser::ParseV1_0
     nlohmann::json ams_json = nlohmann::json::object();
     nlohmann::json ams_array = nlohmann::json::array();
 
@@ -695,6 +685,12 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
                 tray_json["cols"]  = cols;
                 tray_json["ctype"] = multi && tray->colors_gradient ? 0 : 1;
 
+                // Orca extension to the BBL tray format: a filament_id is shared
+                // by many presets, so it cannot name one.
+                if (!tray->matched_preset_name.empty()) {
+                    tray_json["orca_preset_name"] = tray->matched_preset_name;
+                }
+
                 // Add temperature data if provided
                 if (tray->bed_temp > 0) {
                     tray_json["bed_temp"] = std::to_string(tray->bed_temp);
@@ -735,9 +731,21 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
     // Wrap in the expected structure for ParseV1_0
     nlohmann::json print_json = nlohmann::json::object();
     print_json["ams"] = ams_json;
+    return print_json;
+}
 
-    // Call the parser to populate DevFilaSystem
-    DevFilaSystemParser::ParseV1_0(print_json, obj, obj->GetFilaSystem().get(), false);
+void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays)
+{
+    auto* dev_manager = GUI::wxGetApp().getDeviceManager();
+    if (!dev_manager) {
+        return;
+    }
+    MachineObject* obj = dev_manager->get_my_machine(device_info.dev_id);
+    if (!obj) {
+        return;
+    }
+
+    DevFilaSystemParser::ParseV1_0(ams_payload(ams_count, max_lane_index, trays), obj, obj->GetFilaSystem().get(), false);
     BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::build_ams_payload: Parsed " << trays.size() << " trays";
 
     // Set printer_type so update_sync_status() can match it against the preset's printer type.
@@ -774,9 +782,14 @@ bool MoonrakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
 {
     std::vector<AmsTrayData> trays;
     int max_lane_index = 0;
+    nlohmann::json hh_mmu;
+    bool           hh_queried = false;
     const auto source = select_moonraker_filament_data(trays, max_lane_index,
         [this](auto& out, int& index) { return fetch_moonraker_filament_data(out, index); },
-        [this](auto& out, int& index) { return fetch_hh_filament_info(out, index); },
+        [this, &hh_mmu, &hh_queried](auto& out, int& index) {
+            hh_queried = true;
+            return fetch_hh_filament_info(out, index, hh_mmu);
+        },
         [this](auto& out, int& index) { return fetch_creality_cfs_data(out, index); });
 
     switch (source) {
@@ -805,6 +818,13 @@ bool MoonrakerPrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
         return false;
     }
 
+    // lane_data holds no bypass, so a source that did not read Happy Hare's mmu object reads it for the bypass.
+    if (source != MoonrakerFilamentSource::CrealityCfs) {
+        if (!hh_queried)
+            fetch_hh_mmu(hh_mmu);
+        add_hh_bypass_tray(hh_mmu, trays, max_lane_index);
+    }
+
     build_ams_payload((max_lane_index + 4) / 4, max_lane_index, trays);
     return true;
 }
@@ -816,89 +836,6 @@ std::string MoonrakerPrinterAgent::trim_and_upper(const std::string& input)
     std::transform(result.begin(), result.end(), result.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return result;
-}
-
-std::string MoonrakerPrinterAgent::map_filament_type_to_generic_id(const std::string& filament_type)
-{
-    const std::string upper = trim_and_upper(filament_type);
-
-    // Normalize reported material names (trimmed, uppercased) to an OrcaFilamentLibrary
-    // generic family. The family's filament_id is resolved from the loaded system presets
-    // below rather than hardcoded, so profile id re-mints never require touching this table.
-    // scripts/test_moonraker_lane_data.py parses this initializer; keep the {"A", "B"} format.
-    static const std::map<std::string, std::string> type_to_ofl_family = {
-        // PLA variants
-        {"PLA", "PLA"},
-        {"PLA+", "PLA"},
-        {"PLA PRO", "PLA"},
-        {"PLA-CF", "PLA-CF"},
-        {"PLA MATTE", "PLA Matte"},
-        {"PLA-MATTE", "PLA Matte"},
-        {"PLA SILK", "PLA Silk"},
-        {"PLA-SILK", "PLA Silk"},
-        {"PLA HIGH SPEED", "PLA High Speed"},
-        {"PLA-HS", "PLA High Speed"},
-        {"PLA HS", "PLA High Speed"},
-
-        // ABS/ASA variants
-        {"ABS", "ABS"},
-        {"ABS+", "ABS"},
-        {"ASA", "ASA"},
-
-        // PETG/PET variants
-        {"PETG", "PETG"},
-        {"PETG+", "PETG"},
-        {"PET", "PETG"},
-        {"PETG HF", "PETG HF"},
-        {"PETG-HF", "PETG HF"},
-        {"PETG-CF", "PETG-CF"},
-        {"PCTG", "PCTG"},
-
-        // PA/Nylon variants
-        {"PA", "PA"},
-        {"NYLON", "PA"},
-        {"PA-CF", "PA-CF"},
-        {"PPA", "PPA-CF"},
-        {"PPA-CF", "PPA-CF"},
-        {"PPA-GF", "PPA-GF"},
-
-        // PC variants
-        {"PC", "PC"},
-
-        // PP/PE variants
-        {"PE", "PE"},
-        {"PE-CF", "PE-CF"},
-        {"PP", "PP"},
-        {"PP-CF", "PP-CF"},
-        {"PP-GF", "PP-GF"},
-
-        // Support materials
-        {"PVA", "PVA"},
-        {"HIPS", "HIPS"},
-        {"BVOH", "BVOH"},
-
-        // TPU variants
-        {"TPU", "TPU"},
-
-        // Other materials
-        {"EVA", "EVA"},
-        {"PHA", "PHA"},
-        {"COPE", "CoPE"},
-        {"SBS", "SBS"},
-    };
-
-    auto it = type_to_ofl_family.find(upper);
-    if (it == type_to_ofl_family.end())
-        return UNKNOWN_FILAMENT_ID;
-
-    if (auto* bundle = GUI::wxGetApp().preset_bundle) {
-        const Preset* preset = bundle->filaments.find_preset("Generic " + it->second + " @System");
-        if (preset != nullptr && preset->is_system && !preset->filament_id.empty())
-            return preset->filament_id;
-    }
-
-    // Unknown material, or no loaded preset data to resolve against
-    return UNKNOWN_FILAMENT_ID;
 }
 
 bool MoonrakerPrinterAgent::fetch_creality_cfs_data(std::vector<AmsTrayData>& trays, int& max_lane_index)
@@ -928,9 +865,12 @@ bool MoonrakerPrinterAgent::fetch_creality_cfs_data(std::vector<AmsTrayData>& tr
         data.tray_type = slot.material_type;
         data.tray_color = slot.color;
         data.has_filament = true;
-        data.tray_info_idx = bundle ? bundle->filaments.filament_id_by_type(data.tray_type) : std::string();
-        if (data.tray_info_idx.empty())
-            data.tray_info_idx = map_filament_type_to_generic_id(data.tray_type);
+        FilamentMatchInput match_input;
+        match_input.tray_type = data.tray_type;
+        match_input.color     = data.tray_color;
+        const auto match = FilamentMatcher::resolve(bundle ? &bundle->filaments : nullptr, match_input);
+        data.tray_info_idx       = match.filament_id;
+        data.matched_preset_name = match.preset_name;
         max_lane_index = std::max(max_lane_index, data.slot_index);
         trays.push_back(std::move(data));
     }
@@ -967,6 +907,34 @@ int MoonrakerPrinterAgent::safe_array_int(const nlohmann::json& arr, int idx)
     if (arr.is_array() && idx >= 0 && idx < static_cast<int>(arr.size()) && arr[idx].is_number())
         return arr[idx].get<int>();
     return 0;
+}
+
+FilamentMatchInput MoonrakerPrinterAgent::lane_match_input(const nlohmann::json& lane)
+{
+    // filament_id may hold one of our ids or a preset name.  Only a string counts: Happy Hare
+    // writes Spoolman's numeric record id under the same key.
+    FilamentMatchInput input;
+    input.preset_ref    = safe_json_string(lane, "filament_id");
+    input.vendor_name   = safe_json_string(lane, "vendor_name");
+    input.filament_name = safe_json_string(lane, "name");
+    input.tray_type     = safe_json_string(lane, "material");
+    input.color         = safe_json_string(lane, "color");
+    return input;
+}
+
+FilamentMatchInput MoonrakerPrinterAgent::hh_gate_match_input(const nlohmann::json& mmu, int gate)
+{
+    static const nlohmann::json none = nlohmann::json::array();
+    auto gate_array = [&mmu](const char* key) -> const nlohmann::json& {
+        auto it = mmu.find(key);
+        return it != mmu.end() ? *it : none;
+    };
+    FilamentMatchInput input;
+    input.vendor_name   = safe_array_string(gate_array("gate_vendor"), gate);
+    input.filament_name = safe_array_string(gate_array("gate_filament_name"), gate);
+    input.tray_type     = safe_array_string(gate_array("gate_material"), gate);
+    input.color         = safe_array_string(gate_array("gate_color"), gate);
+    return input;
 }
 
 std::string MoonrakerPrinterAgent::normalize_color_value(const std::string& color)
@@ -1078,22 +1046,18 @@ bool MoonrakerPrinterAgent::fetch_moonraker_filament_data(std::vector<AmsTrayDat
             continue;
         }
 
+        const FilamentMatchInput match_input = lane_match_input(lane_obj);
         AmsTrayData tray;
         tray.slot_index = lane_index;
-        tray.tray_color = safe_json_string(lane_obj, "color");
-        tray.tray_type = safe_json_string(lane_obj, "material");
+        tray.tray_color = match_input.color;
+        tray.tray_type = match_input.tray_type;
         tray.bed_temp = safe_json_int(lane_obj, "bed_temp");
         tray.nozzle_temp = safe_json_int(lane_obj, "nozzle_temp");
         tray.has_filament = !tray.tray_type.empty();
-        // A lane's filament_id goes to AMS sync as the tray id, which matches it like a Bambu tray's
-        // and falls back to the material type when no compatible preset carries it. Only a string
-        // counts: Happy Hare writes Spoolman's numeric filament record id under the same key.
-        tray.tray_info_idx = safe_json_string(lane_obj, "filament_id");
         auto* bundle = GUI::wxGetApp().preset_bundle;
-        if (tray.tray_info_idx.empty() && bundle)
-            tray.tray_info_idx = bundle->filaments.filament_id_by_type(tray.tray_type);
-        if (tray.tray_info_idx.empty())
-            tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
+        const auto match = FilamentMatcher::resolve(bundle ? &bundle->filaments : nullptr, match_input);
+        tray.tray_info_idx       = match.filament_id;
+        tray.matched_preset_name = match.preset_name;
 
         max_lane_index = std::max(max_lane_index, lane_index);
         trays.push_back(tray);
@@ -1107,8 +1071,71 @@ bool MoonrakerPrinterAgent::fetch_moonraker_filament_data(std::vector<AmsTrayDat
     return true;
 }
 
-// Fetch filament info from Happy Hare MMU
-bool MoonrakerPrinterAgent::fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index)
+// Fills a Happy Hare tray from what it reported; a spool with no material is unnamed, so it stays a placeholder.
+void MoonrakerPrinterAgent::resolve_hh_tray(AmsTrayData& tray, const FilamentMatchInput& input, const PresetCollection* filaments)
+{
+    tray.has_filament = true;
+    tray.tray_type    = input.tray_type;
+    tray.tray_color   = input.color;
+    if (input.tray_type.empty())
+        return;
+    const auto match         = FilamentMatcher::resolve(filaments, input);
+    tray.tray_info_idx       = match.filament_id;
+    tray.matched_preset_name = match.preset_name;
+}
+
+std::optional<MoonrakerPrinterAgent::AmsTrayData> MoonrakerPrinterAgent::hh_gate_tray(const nlohmann::json& mmu, int gate, const PresetCollection* filaments)
+{
+    static const nlohmann::json none = nlohmann::json::array();
+    const auto                  it   = mmu.find("gate_status");
+    // Happy Hare's gate_status: -1 = unknown, 0 = empty, 1 or 2 = available
+    if (safe_array_int(it != mmu.end() ? *it : none, gate) <= 0)
+        return std::nullopt;
+
+    AmsTrayData tray;
+    tray.slot_index = gate;
+    resolve_hh_tray(tray, hh_gate_match_input(mmu, gate), filaments);
+    const auto temperature = mmu.find("gate_temperature");
+    tray.nozzle_temp       = safe_array_int(temperature != mmu.end() ? *temperature : none, gate);
+    return tray;
+}
+
+std::optional<MoonrakerPrinterAgent::AmsTrayData> MoonrakerPrinterAgent::hh_bypass_tray(const nlohmann::json& mmu, const PresetCollection* filaments)
+{
+    // Only Happy Hare says whether the bypass is on, and where: a missing field means off.
+    const auto tool = mmu.find("bypass_tool");
+    if (tool == mmu.end() || !tool->is_number_integer() || tool->get<int>() < 0)
+        return std::nullopt;
+
+    FilamentMatchInput input;
+    input.vendor_name   = safe_json_string(mmu, "bypass_vendor");
+    input.filament_name = safe_json_string(mmu, "bypass_filament_name");
+    input.tray_type     = safe_json_string(mmu, "bypass_material");
+    input.color         = safe_json_string(mmu, "bypass_color");
+
+    AmsTrayData tray;
+    tray.slot_index = tool->get<int>();
+    resolve_hh_tray(tray, input, filaments);
+    tray.nozzle_temp = safe_json_int(mmu, "bypass_temperature");
+    return tray;
+}
+
+void MoonrakerPrinterAgent::add_hh_bypass_tray(const nlohmann::json& mmu, std::vector<AmsTrayData>& trays, int& max_lane_index) const
+{
+    auto* bundle = GUI::wxGetApp().preset_bundle;
+    auto  tray   = hh_bypass_tray(mmu, bundle ? &bundle->filaments : nullptr);
+    if (!tray)
+        return;
+    if (std::any_of(trays.begin(), trays.end(), [&tray](const AmsTrayData& t) { return t.slot_index == tray->slot_index; })) {
+        BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent::add_hh_bypass_tray: Slot " << tray->slot_index
+                                   << " already holds a tray, ignoring the bypass";
+        return;
+    }
+    max_lane_index = std::max(max_lane_index, tray->slot_index);
+    trays.push_back(std::move(*tray));
+}
+
+bool MoonrakerPrinterAgent::fetch_hh_mmu(nlohmann::json& mmu)
 {
     // Query Happy Hare MMU status
     std::string url = join_url(device_info.base_url, "/printer/objects/query?mmu");
@@ -1140,30 +1167,40 @@ bool MoonrakerPrinterAgent::fetch_hh_filament_info(std::vector<AmsTrayData>& tra
         .perform_sync();
 
     if (!success) {
-        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_filament_info: Failed to fetch HH data: " << http_error;
+        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_mmu: Failed to fetch HH data: " << http_error;
         return false;
     }
 
     auto json = nlohmann::json::parse(response_body, nullptr, false, true);
     if (json.is_discarded()) {
-        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_filament_info: Invalid JSON response";
+        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_mmu: Invalid JSON response";
         return false;
     }
 
     // Expected structure: { "result": { "status": { "mmu": { ... } } } }
     if (!json.contains("result") || !json["result"].contains("status") ||
         !json["result"]["status"].contains("mmu") || !json["result"]["status"]["mmu"].is_object()) {
-        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_filament_info: No mmu object in response";
+        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_mmu: No mmu object in response";
         return false;
     }
 
-    const auto& mmu = json["result"]["status"]["mmu"];
-
-    // Check if HH is installed (empty mmu object means HH not installed)
-    if (mmu.empty()) {
-        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_filament_info: Empty mmu object (HH not installed)";
+    // An empty mmu object means HH is not installed
+    if (json["result"]["status"]["mmu"].empty()) {
+        BOOST_LOG_TRIVIAL(debug) << "MoonrakerPrinterAgent::fetch_hh_mmu: Empty mmu object (HH not installed)";
         return false;
     }
+
+    mmu = std::move(json["result"]["status"]["mmu"]);
+    return true;
+}
+
+// Fetch filament info from Happy Hare MMU
+bool MoonrakerPrinterAgent::fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index, nlohmann::json& mmu_out)
+{
+    nlohmann::json mmu;
+    if (!fetch_hh_mmu(mmu))
+        return false;
+    mmu_out = mmu;
 
     // Get num_gates
     if (!mmu.contains("num_gates") || !mmu["num_gates"].is_number()) {
@@ -1177,54 +1214,25 @@ bool MoonrakerPrinterAgent::fetch_hh_filament_info(std::vector<AmsTrayData>& tra
         return false;
     }
 
-    // Get arrays
-    const auto& gate_status = mmu.contains("gate_status") ? mmu["gate_status"] : nlohmann::json::array();
-    const auto& gate_material = mmu.contains("gate_material") ? mmu["gate_material"] : nlohmann::json::array();
-    const auto& gate_color = mmu.contains("gate_color") ? mmu["gate_color"] : nlohmann::json::array();
-    const auto& gate_temperature = mmu.contains("gate_temperature") ? mmu["gate_temperature"] : nlohmann::json::array();
-
-    if (!gate_status.is_array() || !gate_material.is_array() ||
-        !gate_color.is_array() || !gate_temperature.is_array()) {
-        BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent::fetch_hh_filament_info: HH arrays not found or invalid type";
-        return false;
+    // A missing array reads as empty; hh_gate_tray() reads the gate arrays.
+    for (const char* key : {"gate_status", "gate_material", "gate_color", "gate_temperature"}) {
+        if (mmu.contains(key) && !mmu[key].is_array()) {
+            BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent::fetch_hh_filament_info: HH arrays not found or invalid type";
+            return false;
+        }
     }
 
     // Parse gate data
     trays.clear();
     max_lane_index = 0;
 
+    auto* bundle = GUI::wxGetApp().preset_bundle;
     for (int gate_idx = 0; gate_idx < num_gates; ++gate_idx) {
-        // Check gate_status: -1 = unknown, 0 = empty, 1 or 2 = available
-        int status = safe_array_int(gate_status, gate_idx);
-        if (status <= 0) {
-            continue;  // Skip unknown or empty gates
-        }
-
-        // Extract gate data
-        std::string material = safe_array_string(gate_material, gate_idx);
-        std::string color = safe_array_string(gate_color, gate_idx);
-        int nozzle_temp = safe_array_int(gate_temperature, gate_idx);
-
-        // Skip if no material type (empty gate)
-        if (material.empty()) {
+        auto tray = hh_gate_tray(mmu, gate_idx, bundle ? &bundle->filaments : nullptr);
+        if (!tray)
             continue;
-        }
-
-        AmsTrayData tray;
-        tray.slot_index = gate_idx;
-        tray.tray_type = material;
-        tray.tray_color = color;
-        tray.nozzle_temp = nozzle_temp;
-        tray.bed_temp = 0;  // HH doesn't provide bed temp in gate arrays
-        tray.has_filament = true;
-
-        auto* bundle = GUI::wxGetApp().preset_bundle;
-        tray.tray_info_idx = bundle ? bundle->filaments.filament_id_by_type(tray.tray_type) : std::string();
-        if (tray.tray_info_idx.empty())
-            tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
-
         max_lane_index = std::max(max_lane_index, gate_idx);
-        trays.push_back(tray);
+        trays.push_back(std::move(*tray));
     }
 
     if (trays.empty()) {

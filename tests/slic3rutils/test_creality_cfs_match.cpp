@@ -8,6 +8,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "slic3r/Utils/CrealityCfs.hpp"
 #include "slic3r/Utils/CrealityPrintAgent.hpp"
+#include "slic3r/Utils/FilamentMatcher.hpp"
 
 using namespace Slic3r;
 
@@ -79,7 +80,7 @@ std::string match(const std::vector<FilamentSpec> &specs, const std::string &spo
     vendor.name  = "Creality";
     library.name = PresetBundle::ORCA_FILAMENT_LIBRARY;
     populate(filaments, specs, vendor, library);
-    return CrealityPrintAgent::match_filament_preset(filaments, spool_vendor, spool_name, base_type);
+    return CrealityPrintAgent::match_filament_preset(&filaments, spool_vendor, spool_name, base_type).filament_id;
 }
 
 } // namespace
@@ -170,17 +171,16 @@ TEST_CASE("The Creality CFS parser tolerates a malformed same_material list", "[
 }
 
 // Orca: a CFS spool that names no recognised product must map to the vendor's plain generic. The
-// subtype variants ("High Speed", "Matte", "Silk") score just as well on vendor alone, and since
-// each is its own product with its own filament_id, letting one of them win sends the printer the
-// id of a filament the user does not have loaded.
+// subtype variants ("High Speed", "Matte", "Silk") match on vendor and type just as well, but carry
+// name words the spool never reported; each is its own product with its own filament_id, so letting
+// one of them win sends the printer the id of a filament the user does not have loaded.
 TEST_CASE("An unbranded CFS spool maps to the vendor's plain generic, not a subtype", "[CFS][Creality]")
 {
     CHECK(match(k2_stock_nozzle, "Creality", "", "PLA") == "PLA-GENERIC");
 }
 
-// Orca: the vendor bonus reads the preset's owning VendorProfile. "Generic PETG @K2-all" does not
-// repeat "Creality" anywhere in its name, so a name based vendor test scored nothing for it and the
-// spool fell through to the collection wide first-of-type - an unrelated third party PETG.
+// Orca: a preset with no vendor of its own belongs to the bundle that ships it. "Generic PETG @K2-all"
+// does not repeat "Creality" anywhere in its name, so only its bundle makes it Creality's.
 TEST_CASE("A CFS spool matches its vendor's presets even when the name omits the vendor", "[CFS][Creality]")
 {
     CHECK(match(k2_stock_nozzle, "Creality", "", "PETG") == "PETG-GENERIC");
@@ -191,30 +191,21 @@ TEST_CASE("A branded CFS spool still beats the generic", "[CFS][Creality]")
     CHECK(match(k2_stock_nozzle, "Creality", "Hyper PLA", "PLA") == "PLA-HYPER");
 }
 
-// Orca: the specificity penalty must not stop a spool that genuinely asks for a subtype from
-// getting it - only unclaimed qualifiers are penalised.
+// Orca: a subtype the spool names is claimed, so the preset carrying it is no longer passed over
+// for its extra name words.
 TEST_CASE("A CFS spool that names a subtype gets that subtype", "[CFS][Creality]")
 {
     CHECK(match(k2_stock_nozzle, "Creality", "Generic PLA Silk", "PLA") == "PLA-SILK");
     CHECK(match(k2_stock_nozzle, "Creality", "Generic PLA Matte", "PLA") == "PLA-MATTE");
 }
 
-// Orca: a third party spool matches no preset by brand or vendor, so it falls back to the first
-// visible preset of the same type rather than returning nothing. Which one that is depends on the
-// collection's ordering, so only the type is pinned here - what matters is that a PLA spool never
-// comes back empty and never comes back as another material.
-TEST_CASE("A CFS spool from an unknown vendor falls back to a preset of the same type", "[CFS][Creality]")
+// Orca: a spool's brand is its identity. A third party spool matches no preset of its brand, and
+// neither the Generic preset of its type nor another brand's ("AliZ PLA") answers for it: the slot
+// is left as a spool the printer could not name.
+TEST_CASE("A CFS spool from a vendor with no preset of its own is left unselected", "[CFS][Creality]")
 {
-    const std::string matched = match(k2_stock_nozzle, "SomeOtherBrand", "", "PLA");
-    REQUIRE_FALSE(matched.empty());
-    const auto spec = std::find_if(k2_stock_nozzle.begin(), k2_stock_nozzle.end(),
-                                   [&](const FilamentSpec &s) { return matched == s.filament_id; });
-    REQUIRE(spec != k2_stock_nozzle.end());
-    CHECK(std::string(spec->filament_type) == "PLA");
-}
+    CHECK(match(k2_stock_nozzle, "SomeOtherBrand", "", "PLA").empty());
 
-TEST_CASE("A CFS fallback never selects another material when its type is unavailable", "[CFS][Creality]")
-{
     const std::vector<FilamentSpec> no_system_abs{
         {"Generic TPU @System", "TPU-GENERIC", "TPU", /*is_library=*/true},
         {"My ABS", "ABS-USER", "ABS", /*is_library=*/false, /*is_system=*/false},
@@ -222,9 +213,29 @@ TEST_CASE("A CFS fallback never selects another material when its type is unavai
     CHECK(match(no_system_abs, "Unknown", "", "ABS").empty());
 }
 
+// Orca: an unbranded spool falls back to the Generic preset of its type. An empty result is treated
+// as a spool the printer could not name; any id would send sync to fallbacks that can end on a
+// preset of another material.
+TEST_CASE("An unbranded CFS spool takes the Generic preset of its type, and never another material", "[CFS][Creality]")
+{
+    CHECK(match(k2_stock_nozzle, "", "", "PLA") == "PLA-GENERIC");
+
+    const std::vector<FilamentSpec> only_tpu{
+        {"Generic TPU @System", "TPU-GENERIC", "TPU", /*is_library=*/true},
+    };
+    CHECK(match(only_tpu, "", "", "ABS").empty());
+}
+
+TEST_CASE("A CFS spool matches no preset before any are loaded", "[CFS][Creality]")
+{
+    const auto r = CrealityPrintAgent::match_filament_preset(nullptr, "Creality", "Hyper PLA", "PLA");
+    CHECK(r.filament_id.empty());
+    CHECK(r.preset_name.empty());
+}
+
 // Orca: Creality's bundle also ships third party filaments ("eSUN PLA+ @K2 Plus-all"). Those carry
-// Creality's VendorProfile but name their real brand, so the vendor bonus has to accept a name
-// match as well as a profile match - otherwise an eSUN spool stops matching its own preset.
+// Creality's VendorProfile but name their real brand, so a preset answers to the vendor its name
+// carries as well as its bundle's - otherwise an eSUN spool stops matching its own preset.
 TEST_CASE("A third party spool matches its preset inside the printer vendor's bundle", "[CFS][Creality]")
 {
     const std::vector<FilamentSpec> with_third_party{

@@ -4022,6 +4022,23 @@ Preset* PresetCollection::find_preset(const std::string &name, bool first_visibl
     return first_visible_if_not_found ? &this->first_visible() : nullptr;
 }
 
+const Preset* PresetCollection::find_preset_any_case(const std::string& name, const std::function<bool(const Preset&)>& eligible) const
+{
+    const Preset* folded       = nullptr;
+    size_t        folded_count = 0;
+    for (const Preset& preset : m_presets) {
+        if (preset.is_default || !eligible(preset))
+            continue;
+        if (preset.name == name)
+            return &preset;
+        if (boost::iequals(preset.name, name)) {
+            folded = &preset;
+            ++folded_count;
+        }
+    }
+    return folded_count == 1 ? folded : nullptr;
+}
+
 Preset* PresetCollection::find_preset2(const std::string& name, bool auto_match/* = true */)
 {
     auto preset = find_preset(name, false, true);
@@ -4070,46 +4087,6 @@ size_t PresetCollection::first_visible_idx() const
             first_visible = 0;
     }
     return first_visible;
-}
-
-size_t PresetCollection::first_visible_idx_by_type(const std::string& filament_type) const
-{
-    size_t start = m_default_suppressed ? m_num_default_presets : 0;
-
-    // Find the first visible, compatible, system base preset whose filament_type matches target.
-    auto find_by_type = [&](const std::string& target) -> size_t {
-        for (size_t i = start; i < m_presets.size(); ++i) {
-            const auto& p = m_presets[i];
-            if (p.is_visible && p.is_compatible && p.is_system
-                && get_preset_base(p) == &p
-                && p.config.opt_string("filament_type", 0u) == target)
-                return i;
-        }
-        return size_t(-1);
-    };
-
-    // 1. Exact filament_type match
-    size_t idx = find_by_type(filament_type);
-    if (idx != size_t(-1))
-        return idx;
-
-    // 2. Base type fallback: strip modifier after first space
-    //    e.g. "PLA High Speed" -> "PLA"
-    //    Dash-separated types like "PA-CF", "PET-CF" are distinct materials, not modifiers.
-    auto sep = filament_type.find(' ');
-    if (sep != std::string::npos) {
-        idx = find_by_type(filament_type.substr(0, sep));
-        if (idx != size_t(-1))
-            return idx;
-    }
-
-    return size_t(-1);
-}
-
-std::string PresetCollection::filament_id_by_type(const std::string& filament_type) const
-{
-    const size_t idx = first_visible_idx_by_type(filament_type);
-    return idx == size_t(-1) ? std::string() : preset(idx).filament_id;
 }
 
 std::vector<std::string> PresetCollection::diameters_of_selected_printer()
