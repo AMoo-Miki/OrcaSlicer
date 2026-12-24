@@ -1,6 +1,7 @@
 #ifndef __MOONRAKER_PRINTER_AGENT_HPP__
 #define __MOONRAKER_PRINTER_AGENT_HPP__
 
+#include "FilamentMatcher.hpp"
 #include "IPrinterAgent.hpp"
 #include "bambu_networking.hpp"
 #include "libslic3r/MachineTopology.hpp"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -88,6 +90,9 @@ public:
     static std::string safe_array_string(const nlohmann::json& arr, int idx);
     static int safe_array_int(const nlohmann::json& arr, int idx);
 
+    static FilamentMatchInput lane_match_input(const nlohmann::json& lane);
+    static FilamentMatchInput hh_gate_match_input(const nlohmann::json& mmu, int gate);
+
 protected:
     // Reads the filament slots from lane_data alone. False when no lane there holds filament.
     bool fetch_lane_filament_info();
@@ -130,21 +135,34 @@ protected:
                                               // Used when it holds two or more; otherwise tray_color is the only one.
         bool        colors_gradient = false;  // With tray_colors: blend them as a gradient instead of drawing segments
         std::string tray_info_idx;       // Filament ID (optional)
+        std::string matched_preset_name; // Optional; tray_info_idx is shared, so cannot name a preset
         int         bed_temp = 0;        // Optional
         int         nozzle_temp = 0;     // Optional
         int         extruder_index = -1; // 0-based printer extruder the slot feeds, -1 when not reported
         int         remain = -1;         // Filament left, 0..100; -1 when the printer does not report it
     };
 
-    // Turns a lane_data response into one tray per lane. The preset of a lane without a filament_id is found by its
-    // material among `filaments` when given. False when the response lists no lane.
+    // Turns a lane_data response into one tray per lane, each resolved against `filaments` when given.
+    // False when the response lists no lane.
     static bool parse_lane_data(const nlohmann::json& json, const PresetCollection* filaments, std::vector<AmsTrayData>& trays, int& max_lane_index);
     // Keeps the extruder of each lane for material_units(), which reports no unit without lanes.
     void store_lane_extruders(const std::vector<AmsTrayData>& lanes);
 
-    // Build ams JSON and call parser. An external spool, when given, becomes the printer's external
-    // spool (vt_slot), so the print dialog can map filaments to it; without one the external spool is left as it is.
-    // `ams_type` picks how the device page draws each unit; an AMS-Lite unit shows no filament level.
+    static void resolve_hh_tray(AmsTrayData& tray, const FilamentMatchInput& input, const PresetCollection* filaments);
+    // The tray of a Happy Hare gate, or nullopt for a gate that is empty or of unknown status. A loaded gate
+    // whose material nobody named is a placeholder: present, with no preset.
+    static std::optional<AmsTrayData> hh_gate_tray(const nlohmann::json& mmu, int gate, const PresetCollection* filaments);
+    // The tray of Happy Hare's bypass, at the slot of mmu's bypass_tool, or nullopt when the bypass is off.
+    // Happy Hare names no filament for it unless bypass_material is present; without one it is a placeholder.
+    static std::optional<AmsTrayData> hh_bypass_tray(const nlohmann::json& mmu, const PresetCollection* filaments);
+
+    // The trays in the BBL print-report format DevFilaSystemParser::ParseV1_0 reads, with the external spool,
+    // when given, as its "vt_tray". `ams_type` picks how the device page draws each unit; an AMS-Lite unit
+    // shows no filament level.
+    nlohmann::json ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays,
+                               const AmsTrayData* external_spool = nullptr, DevAmsType ams_type = DevAmsType::AMS_LITE) const;
+    // Parses ams_payload() into this printer's MachineObject. An external spool, when given, becomes the printer's
+    // external spool (vt_slot), so the print dialog can map filaments to it; without one it is left as it is.
     void build_ams_payload(int ams_count, int max_lane_index, const std::vector<AmsTrayData>& trays,
                            const AmsTrayData* external_spool = nullptr, DevAmsType ams_type = DevAmsType::AMS_LITE);
     // Name shown for a filament unit, or empty for the default name of its `ams_type`
@@ -176,7 +194,7 @@ protected:
     mutable std::recursive_mutex       state_mutex;
 
     // Helpers
-    bool        is_numeric(const std::string& value);
+    static bool is_numeric(const std::string& value);
     std::string normalize_base_url(bool use_ssl, const std::string& host, const std::string& port);
     std::string sanitize_filename(const std::string& filename);
     std::string join_url(const std::string& base_url, const std::string& path) const;
@@ -187,9 +205,6 @@ protected:
 
     // Trim whitespace and convert to uppercase
     static std::string trim_and_upper(const std::string& input);
-
-    // Map filament type to OrcaFilamentLibrary preset ID for AMS sync compatibility
-    static std::string map_filament_type_to_generic_id(const std::string& filament_type);
 
 private:
     int handle_request(const std::string& dev_id, const std::string& json_str);
@@ -244,7 +259,12 @@ private:
                                    uint64_t generation);
 
     // System-specific filament fetch methods
-    bool fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index);
+    // Reads Happy Hare's mmu object; false when the printer has none
+    bool fetch_hh_mmu(nlohmann::json& mmu);
+    // `mmu` receives the mmu object whenever one was read, for the bypass
+    bool fetch_hh_filament_info(std::vector<AmsTrayData>& trays, int& max_lane_index, nlohmann::json& mmu);
+    // Adds Happy Hare's bypass tray to the trays of any source but Creality's
+    void add_hh_bypass_tray(const nlohmann::json& mmu, std::vector<AmsTrayData>& trays, int& max_lane_index) const;
     bool fetch_moonraker_filament_data(std::vector<AmsTrayData>& trays, int& max_lane_index);
     bool fetch_creality_cfs_data(std::vector<AmsTrayData>& trays, int& max_lane_index);
 

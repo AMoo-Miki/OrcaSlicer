@@ -823,6 +823,10 @@ public:
     {
         return const_cast<PresetCollection*>(this)->find_preset(name, first_visible_if_not_found);
     }
+    // The preset of this name that `eligible` takes, else the one it takes whose name differs
+    // from it only in case, since shipped names can differ only in case ("... @Base",
+    // "... @base"); never the default preset.
+    const Preset* find_preset_any_case(const std::string& name, const std::function<bool(const Preset&)>& eligible) const;
     // Orca: find preset, if not found, keep searching in the renamed history. This is function should only be used when find
     // system(parent) presets for custom preset.
     Preset* find_preset2(const std::string& name, bool auto_match = true);
@@ -832,11 +836,6 @@ public:
     }
     
     size_t first_visible_idx() const;
-    // Return the index of the first visible, compatible, system base preset
-    // matching the given filament_type, falling back to its base type; size_t(-1) when neither is found.
-    size_t first_visible_idx_by_type(const std::string& filament_type) const;
-    // Return the filament_id of the best-matching visible preset for the given filament type; empty when none.
-    std::string filament_id_by_type(const std::string& filament_type) const;
     // Return index of the first compatible preset. Certainly at least the '- default -' preset shall be compatible.
     // If one of the prefered_alternates is compatible, select it.
     template<typename PreferedCondition> size_t first_compatible_idx(PreferedCondition prefered_condition) const

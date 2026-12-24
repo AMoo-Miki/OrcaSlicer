@@ -38,6 +38,7 @@
 #include "slic3r/GUI/DeviceCore/DevFilaSwitch.h"
 #include "slic3r/GUI/DeviceCore/DevUtil.h"
 #include "slic3r/GUI/Widgets/AMSItem.hpp"
+#include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -177,6 +178,72 @@ TEST_CASE("A unit sent as an AMS keeps each slot's reported level", "[DevFilaSys
     CHECK(info.get_humidity_display_idx() == -1);
     info.ams_humidity = 3;
     CHECK(info.get_humidity_display_idx() == 3);
+}
+
+namespace {
+class PayloadAgent : public MoonrakerPrinterAgent
+{
+public:
+    PayloadAgent() : MoonrakerPrinterAgent("") {}
+    using MoonrakerPrinterAgent::AmsTrayData;
+    using MoonrakerPrinterAgent::ams_payload;
+};
+} // namespace
+
+TEST_CASE("A pull-mode agent's matched preset reaches the device tray", "[DevFilaSystem]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
+    PayloadAgent  agent;
+
+    PayloadAgent::AmsTrayData matched;
+    matched.slot_index          = 0;
+    matched.has_filament        = true;
+    matched.tray_type           = "PLA";
+    matched.tray_color          = "#FF8000";
+    matched.tray_info_idx       = "GFL99";
+    matched.matched_preset_name = "Polymaker PLA";
+
+    // A spool the matcher found no preset for
+    PayloadAgent::AmsTrayData unmatched;
+    unmatched.slot_index   = 1;
+    unmatched.has_filament = true;
+    unmatched.tray_type    = "PLA";
+    unmatched.tray_color   = "#00FF00";
+
+    // The parser types a tray carrying tray_info_idx and tray_type through the app's preset
+    // bundle and agent, which this headless test has none of; those two fields are checked
+    // on the payload and left out of what is parsed.
+    auto parse = [&](json payload) {
+        for (json& tray : payload["ams"]["ams"][0]["tray"]) {
+            tray.erase("tray_info_idx");
+            tray.erase("tray_type");
+        }
+        DevFilaSystemParser::ParseV1_0(payload, &obj, obj.GetFilaSystem().get(), false);
+    };
+
+    const json payload = agent.ams_payload(1, 1, {matched, unmatched});
+    const json& trays  = payload["ams"]["ams"][0]["tray"];
+    REQUIRE(trays.size() == 2);
+    CHECK(trays[0]["tray_info_idx"] == "GFL99");
+    CHECK(trays[0]["tray_type"] == "PLA");
+    CHECK(trays[1]["tray_info_idx"] == "");
+    CHECK_FALSE(trays[1].contains("orca_preset_name"));
+    parse(payload);
+
+    DevAmsTray* first = obj.GetFilaSystem()->GetAmsTray("0", "0");
+    REQUIRE(first != nullptr);
+    CHECK(first->matched_preset_name == "Polymaker PLA");
+    CHECK_FALSE(first->is_slot_placeholder);
+
+    DevAmsTray* second = obj.GetFilaSystem()->GetAmsTray("0", "1");
+    REQUIRE(second != nullptr);
+    CHECK(second->matched_preset_name.empty());
+    CHECK(second->is_slot_placeholder);
+
+    // A later status whose spool the matcher no longer names leaves no stale name behind
+    matched.matched_preset_name.clear();
+    parse(agent.ams_payload(1, 1, {matched, unmatched}));
+    CHECK(first->matched_preset_name.empty());
 }
 
 TEST_CASE("Switch-bound AMS trays map to the left extruder", "[DevMapping]")
@@ -560,4 +627,16 @@ TEST_CASE("The slots of a rack AMS have tray ids of their own", "[DevFilaSystem]
         REQUIRE(tray != tray_map.end());
         CHECK(tray->second == DevAmsSlotId{33, slot});
     }
+}
+
+TEST_CASE("A pull-mode agent's matched preset reaches the external spool", "[DevFilaSystem]")
+{
+    MachineObject obj(nullptr, nullptr, "test", "test_dev", "127.0.0.1");
+
+    // tray_info_idx and tray_type are left out, as the parser types them through the running app.
+    const json named = json::parse(R"({"id": "254", "tray_color": "AE3C57FF", "orca_preset_name": "Acme PLA Silk"})");
+    CHECK(obj.parse_vt_tray(named).matched_preset_name == "Acme PLA Silk");
+
+    const json unnamed = json::parse(R"({"id": "254", "tray_color": "AE3C57FF"})");
+    CHECK(obj.parse_vt_tray(unnamed).matched_preset_name.empty());
 }

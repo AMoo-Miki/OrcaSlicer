@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IPrinterAgent.hpp"
+#include "FilamentMatcher.hpp"
 #include "MoonrakerPrinterAgent.hpp"
 
 #include <string>
@@ -24,13 +25,11 @@ public:
 
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
 
-    // Pick the filament_id of the closest visible base preset for a spool's vendor, type, sub type
-    // and colour. Static so the matcher can be exercised without a printer.
-    static std::string find_closest_color_preset_by_vendor_and_type(const PresetCollection& filaments,
-                                                                    const std::string&      vendor_name,
-                                                                    const std::string&      filament_type,
-                                                                    const std::string&      sub_type,
-                                                                    const std::string&      color_rgba);
+    static FilamentMatcher::FilamentMatchResult match_filament(const PresetCollection* filaments,
+                                                               const std::string&      vendor_name,
+                                                               const std::string&      filament_type,
+                                                               const std::string&      sub_type,
+                                                               const std::string&      color_rgba);
 
     // Turn the `result.status` object of a print_task_config + filament_detect query into one tray
     // per toolhead. Presets are matched against `filaments` when given. Returns false when the

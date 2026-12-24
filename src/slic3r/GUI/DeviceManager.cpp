@@ -5328,6 +5328,9 @@ DevAmsTray MachineObject::parse_vt_tray(json vtray)
             vt_tray.sub_brands = vtray["tray_sub_brands"].get<std::string>();
         else
             vt_tray.sub_brands = "";
+        // Orca extension, emitted by pull-mode agents only.
+        if (vtray.contains("orca_preset_name"))
+            vt_tray.matched_preset_name = vtray["orca_preset_name"].get<std::string>();
         if (vtray.contains("tray_weight"))
             vt_tray.weight = vtray["tray_weight"].get<std::string>();
         else
